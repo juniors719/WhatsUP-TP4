@@ -1,34 +1,93 @@
 import asyncio
+import socket
+import ssl
 import uuid
-from uuid import UUID
 from typing import TypedDict
+from uuid import UUID
+
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey,
     X25519PublicKey,
 )
-from protocol.framing import send_frame, recv_frame
-from protocol.keys import generate_key_pair, serialize_public_key
+
+from client_terminal import MessageEntry, terminal_chat
+from config import Config, load_config
 from protocol.admin import (
-    ADMIN_LEAVE,
     ADMIN_JOIN,
+    ADMIN_LEAVE,
     ADMIN_MAGIC,
     verify_admin_frame,
 )
+from protocol.auth import LoginError, run_login
+from protocol.auth_frames import (
+    decode_auth_result,
+    encode_auth,
+    recv_auth_frame,
+    send_auth_frame,
+)
+from protocol.constants import (
+    AUTH_FAIL_BAD_AUDIENCE,
+    AUTH_FAIL_BAD_ISSUER,
+    AUTH_FAIL_BAD_SIGNATURE,
+    AUTH_FAIL_DOMAIN_NOT_ALLOWED,
+    AUTH_FAIL_EMAIL_NOT_VERIFIED,
+    AUTH_FAIL_EXPIRED_TOKEN,
+    AUTH_FAIL_INVALID_TOKEN,
+    AUTH_FAIL_JWKS_UNAVAILABLE,
+    AUTH_FAIL_MALFORMED,
+    AUTH_FAIL_NONCE_MISMATCH,
+    AUTH_FAIL_SESSION_LIMIT,
+    AUTH_FAIL_USER_BLOCKED,
+    CLIENT_AUTH_TIMEOUT_SECONDS,
+    MIN_E2E_FRAME_SIZE,
+)
 from protocol.crypto import (
     derive_e2e_keys,
+    deserialize_public_key,
     encrypt_e2e_message,
     validate_and_decrypt_frame,
-    deserialize_public_key
 )
+from protocol.framing import recv_frame, send_frame
 from protocol.handshake import verify_server_handshake_response
-from protocol.constants import (
-    MIN_E2E_FRAME_SIZE
-)
-from client_terminal import MessageEntry, terminal_chat
+from protocol.keys import generate_key_pair, serialize_public_key
+from protocol.tls import client_context, format_tls_error
+
+AUTH_ERROR_MESSAGES: dict[str, str] = {
+    AUTH_FAIL_INVALID_TOKEN: "Token de autenticação inválido — faça login novamente.",
+    AUTH_FAIL_EXPIRED_TOKEN: "Login expirado — faça login novamente.",
+    AUTH_FAIL_BAD_SIGNATURE: "Token com assinatura inválida.",
+    AUTH_FAIL_BAD_AUDIENCE: "Aplicação Google OAuth não autorizada para este servidor (aud inválido).",
+    AUTH_FAIL_BAD_ISSUER: "Emissor do token inválido.",
+    AUTH_FAIL_NONCE_MISMATCH: "Falha de segurança: nonce da sessão não confere.",
+    AUTH_FAIL_EMAIL_NOT_VERIFIED: "E-mail Google não verificado.",
+    AUTH_FAIL_DOMAIN_NOT_ALLOWED: "Seu domínio de e-mail não é permitido neste servidor.",
+    AUTH_FAIL_USER_BLOCKED: "Sua conta está bloqueada neste servidor.",
+    AUTH_FAIL_SESSION_LIMIT: "Limite de conexões simultâneas deste usuário atingido.",
+    AUTH_FAIL_JWKS_UNAVAILABLE: "Servidor não pôde validar o login agora — tente novamente.",
+    AUTH_FAIL_MALFORMED: "Falha de protocolo na autenticação (frame AUTH malformado).",
+}
+
+
+class ServerAuthRejectedError(Exception):
+    """Exceção levantada quando o servidor responde AUTH_FAIL."""
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(format_auth_failure(reason))
+
+
+def format_auth_failure(reason: str) -> str:
+    """Traduz códigos padronizados de AUTH_FAIL para mensagens amigáveis em PT-BR."""
+    return AUTH_ERROR_MESSAGES.get(
+        reason,
+        f"Autenticação rejeitada pelo servidor ({reason}).",
+    )
+
 
 class PeerData(TypedDict):
     public_key_b: X25519PublicKey
+    email: str
     key_send: bytes
     key_recv: bytes
     seq_send: int
@@ -36,59 +95,169 @@ class PeerData(TypedDict):
     IV_base_send: bytes
     IV_base_recv: bytes | None
 
+
 peers: dict[str, PeerData] = {}
 
 # Histórico de mensagens por peer.
-# A lista de um chat específico armazena tanto as que você enviou quanto as que você recebeu daquele peer
 history: dict[str, list[MessageEntry]] = {}
+
+# Identidade OIDC em memória (spec 5.2) — nunca persistida nem impressa em logs.
+auth: dict[str, str] = {}
 
 # Última sequência administrativa aceita na conexão atual com o servidor.
 last_admin_sequence_received = -1
 
 client_lock = asyncio.Lock()
 
-#--------------------------------------------------------------------------------------------
 
-async def main():
-    """Orquestra registro, handshake, sincronização de peers e chat."""
-    global peers, history, last_admin_sequence_received
+# --------------------------------------------------------------------------------------------
+
+async def connect_tls(
+    domain: str,
+    port: int,
+    *,
+    host: str | None = None,
+    cafile: str | None = None,
+    timeout: float = CLIENT_AUTH_TIMEOUT_SECONDS,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Abre conexão TCP protegida por TLS 1.3 validando cadeia de AC e hostname."""
+    target_host = host or domain
+    tls_ctx = client_context(cafile=cafile)
+    try:
+        return await asyncio.wait_for(
+            asyncio.open_connection(
+                target_host,
+                port,
+                ssl=tls_ctx,
+                server_hostname=domain,
+            ),
+            timeout=timeout,
+        )
+    except (
+        ssl.SSLCertVerificationError,
+        ssl.SSLError,
+        ConnectionRefusedError,
+        socket.gaierror,
+        TimeoutError,
+        OSError,
+    ) as exc:
+        raise ConnectionError(format_tls_error(exc, domain, port)) from exc
+
+
+async def authenticate_with_server(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    id_token: str,
+    nonce: str,
+    *,
+    timeout: float = CLIENT_AUTH_TIMEOUT_SECONDS,
+) -> str:
+    """Envia o frame AUTH no túnel TLS 1.3 e aguarda AUTH_OK ou AUTH_FAIL."""
+    await send_auth_frame(writer, encode_auth(id_token, nonce))
+    try:
+        raw_reply = await asyncio.wait_for(recv_auth_frame(reader), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            "Tempo esgotado aguardando confirmação de autenticação do servidor (30 s)."
+        ) from exc
+    except asyncio.IncompleteReadError as exc:
+        raise ConnectionError(
+            "Servidor encerrou a conexão antes de confirmar a autenticação."
+        ) from exc
+
+    ok, value = decode_auth_result(raw_reply)
+    if not ok:
+        raise ServerAuthRejectedError(value)
+    return value
+
+
+async def main(runtime_cfg: Config | None = None):
+    """Orquestra login Google (PKCE), TLS 1.3, AUTH, registro TP3, handshake e chat."""
+    global peers, history, last_admin_sequence_received, auth
+
+    active_cfg = runtime_cfg if runtime_cfg is not None else load_config()
     async with client_lock:
         peers.clear()
         history.clear()
+        auth.clear()
         last_admin_sequence_received = -1
-    
-    # FASE 1: criar identidade e chave efêmera e registrar no servidor.
+
+    # FASE OIDC (D10): login Google no navegador ANTES de abrir o socket TLS.
+    print("Abrindo navegador para login Google... (aguardando conclusão)")
+    try:
+        login_result = await asyncio.to_thread(
+            run_login,
+            active_cfg.google_client_id,
+            active_cfg.google_client_secret,
+        )
+    except LoginError as err:
+        print(f"ERRO NO LOGIN GOOGLE: {err}")
+        return
+
+    auth = {
+        "id_token": login_result["id_token"],
+        "email": login_result["email"],
+        "google_sub": login_result["google_sub"],
+    }
+    nonce = login_result["nonce"]
+    print(
+        f"Login Google concluído ({auth['email']}). "
+        f"Conectando via TLS 1.3 a {active_cfg.domain}:{active_cfg.port}..."
+    )
+
+    # FASE TLS 1.3: túnel cifrado com verificação de cadeia + hostname.
+    try:
+        reader, writer = await connect_tls(active_cfg.domain, active_cfg.port)
+    except ConnectionError as err:
+        print(f"ERRO DE CONEXÃO TLS: {err}")
+        return
+
+    # FASE AUTH: enviar ID Token + nonce dentro do túnel TLS antes do registro TP3.
+    try:
+        verified_email = await authenticate_with_server(
+            reader, writer, auth["id_token"], nonce
+        )
+        auth["email"] = verified_email
+        print(f"Autenticado no servidor como {verified_email} (TLS 1.3 ativo).")
+    except (ServerAuthRejectedError, TimeoutError, ConnectionError, ValueError) as err:
+        print(f"AUTENTICAÇÃO RECUSADA: {err}")
+        writer.close()
+        await writer.wait_closed()
+        return
+
+    # FASE 1 (TP3): criar identidade efêmera de sessão e par X25519 dentro do túnel TLS.
     id_a = uuid.uuid4().bytes
     client_id_str = str(uuid.UUID(bytes=id_a))
-    print(f"Meu client_id: {client_id_str}")
-    
+    print(f"Sessão TP3 iniciada | client_id: {client_id_str}")
+
     sk_a, pk_a = generate_key_pair()
     pk_bytes = serialize_public_key(pk_a)
 
-    (reader, writer) = await asyncio.open_connection('127.0.0.1', 8888)
-
     registration_frame = id_a + pk_bytes
     await send_frame(writer, registration_frame)
-    print(f"Enviado ID de registro: {client_id_str}")
 
-    # FASE 3: autenticar o servidor e carregar a lista inicial de peers (Fase 4).
+    # FASE 3 (TP3): autenticar assinatura RSA-PSS interna do servidor e receber peers iniciais.
     try:
         handshake_response = await recv_frame(reader)
         verify_server_handshake_response(
-            handshake_response, "certs/server.crt", pk_bytes, id_a
+            handshake_response, active_cfg.server_cert_path, pk_bytes, id_a
         )
-        
+
         num_peers_bytes = await recv_frame(reader)
-        num_peers = int.from_bytes(num_peers_bytes, 'big')
+        num_peers = int.from_bytes(num_peers_bytes, "big")
         print(f"Recebendo {num_peers} peer(s) inicial(is)...")
-        
+
         for _ in range(num_peers):
             peer_frame = await recv_frame(reader)
             announcement = await apply_admin_frame(
-                peer_frame, id_a, sk_a
+                peer_frame,
+                id_a,
+                sk_a,
+                pinned_cert_path=active_cfg.server_cert_path,
             )
             if announcement.announcement_type == ADMIN_JOIN:
-                print(f"Peer online: {str(uuid.UUID(bytes=announcement.announced_id))}")
+                peer_label = announcement.email or str(uuid.UUID(bytes=announcement.announced_id))
+                print(f"Peer online: {peer_label}")
 
     except Exception as e:
         print(f"ERRO DE HANDSHAKE / DERIVAÇÃO DE CHAVES: {e}")
@@ -97,8 +266,8 @@ async def main():
         return
 
     receiver = asyncio.create_task(
-        receive_messages(reader, id_a, sk_a)
-    ) # Tarefa assíncrona para receber mensagens de forma contínua
+        receive_messages(reader, id_a, sk_a, pinned_cert_path=active_cfg.server_cert_path)
+    )
     try:
         await terminal_chat(
             writer,
@@ -107,6 +276,7 @@ async def main():
             history,
             client_lock,
             send_chat_message,
+            user_email=verified_email,
         )
     except KeyboardInterrupt:
         pass
@@ -120,14 +290,14 @@ async def main():
         await writer.wait_closed()
 
 
-# FASE 4: validar anúncios administrativos recebidos do servidor.
+# FASE 4: validar anúncios administrativos v2 recebidos do servidor.
 async def apply_admin_frame(
     frame: bytes,
     client_id: bytes,
     sk_a: X25519PrivateKey,
     pinned_cert_path: str = "certs/server.crt",
 ):
-    """Valida um anúncio do servidor e atualiza o estado dos peers."""
+    """Valida um anúncio do servidor (assinado com e-mail) e atualiza o estado dos peers."""
     global last_admin_sequence_received
 
     announcement = verify_admin_frame(
@@ -142,9 +312,10 @@ async def apply_admin_frame(
     peer_id_str = str(uuid.UUID(bytes=announcement.announced_id))
     if announcement.announcement_type == ADMIN_LEAVE:
         async with client_lock:
-            peers.pop(peer_id_str, None)
+            removed = peers.pop(peer_id_str, None)
+            label = announcement.email or (removed["email"] if removed and removed.get("email") else peer_id_str)
             history.setdefault("*", []).append(
-                {"sender": "*", "message": f"{peer_id_str} saiu."}
+                {"sender": "*", "message": f"{label} saiu."}
             )
     else:
         await add_peer(
@@ -154,12 +325,13 @@ async def apply_admin_frame(
             client_id,
             sk_a,
             announcement.salt_srv,
+            email=announcement.email,
         )
     last_admin_sequence_received = announcement.seq_admin
     return announcement
 
 
-# FASE 5: derivar as chaves E2E quando um peer é anunciado.
+# FASE 5: derivar as chaves E2E quando um peer é anunciado (inalterado no E2E).
 async def add_peer(
     peer_id_str: str,
     peer_id_bytes: bytes,
@@ -167,12 +339,12 @@ async def add_peer(
     client_id: bytes,
     sk_a: X25519PrivateKey,
     salt_srv: bytes,
+    email: str = "",
 ) -> None:
-    """Adiciona um peer usando o salt autenticado do handshake."""
+    """Adiciona um peer usando o salt autenticado do handshake e armazena seu e-mail."""
     if len(salt_srv) != 16:
         raise ValueError("salt_srv deve ter exatamente 16 bytes")
 
-    # Deriva as chaves de envio e recebimento para comunicação E2E com o peer
     key_send, key_recv, iv_base_send = derive_e2e_keys(
         sk_a, peer_pk_bytes, client_id, peer_id_bytes, salt_srv
     )
@@ -183,21 +355,23 @@ async def add_peer(
         if existing_peer is not None:
             existing_public_key_bytes = serialize_public_key(existing_peer["public_key_b"])
             if existing_public_key_bytes == peer_pk_bytes:
+                if email:
+                    existing_peer["email"] = email
                 return
-            # A chave mudou para um ID já conhecido; substitua o estado para
-            # iniciar novas sequências e nonces com a nova chave.
 
         peers[peer_id_str] = {
             "public_key_b": public_key_b,
+            "email": email,
             "key_send": key_send,
             "key_recv": key_recv,
-            "seq_send": 0, # Seq da próxima msg enviada ao peer
-            "seq_recv": -1, # Seq da última msg recebida do peer
+            "seq_send": 0,
+            "seq_recv": -1,
             "IV_base_send": iv_base_send,
             "IV_base_recv": None,
         }
 
-# FASE 6: cifrar e enviar uma mensagem E2E.
+
+# FASE 6: cifrar e enviar uma mensagem E2E (inalterado).
 async def send_chat_message(
     writer: asyncio.StreamWriter,
     sender_id: bytes,
@@ -229,18 +403,17 @@ async def send_chat_message(
             "sender": str(uuid.UUID(bytes=sender_id_bytes)),
             "message": message_text,
         })
-    
+
 
 # FASE 7: receber anúncios e mensagens E2E enquanto o chat está ativo.
 async def receive_messages(
     reader: asyncio.StreamReader,
     id_a: bytes,
     sk_a: X25519PrivateKey,
+    pinned_cert_path: str = "certs/server.crt",
 ) -> None:
     """Recebe frames do servidor e atualiza peers e histórico de mensagens."""
-
     while True:
-        # A espera de um frame
         try:
             payload = await recv_frame(reader)
         except asyncio.IncompleteReadError:
@@ -250,10 +423,9 @@ async def receive_messages(
                 )
             return
 
-        # Se for um anúncio administrativo, aplica a validação e atualização de peers.
         if payload.startswith(ADMIN_MAGIC):
             try:
-                await apply_admin_frame(payload, id_a, sk_a)
+                await apply_admin_frame(payload, id_a, sk_a, pinned_cert_path=pinned_cert_path)
             except (ValueError, InvalidSignature) as e:
                 async with client_lock:
                     history.setdefault("*", []).append(
@@ -262,13 +434,13 @@ async def receive_messages(
                             "message": f"Anúncio administrativo inválido: {e}",
                         }
                     )
-                    
-        # Se não for anúncio de peer e for menor que 68 bytes, é um frame inválido.
+
         elif len(payload) < MIN_E2E_FRAME_SIZE:
             async with client_lock:
-                history.setdefault("*", []).append( {"sender": "*", "message": f"Frame inesperado recebido ({len(payload)} bytes)."})
-        
-        # Só frames E2E (68 bytes ou mais) chegam à validação criptográfica.
+                history.setdefault("*", []).append(
+                    {"sender": "*", "message": f"Frame inesperado recebido ({len(payload)} bytes)."}
+                )
+
         else:
             try:
                 async with client_lock:
@@ -276,9 +448,11 @@ async def receive_messages(
                     message = plaintext.decode("utf-8", errors="replace")
                     history.setdefault(id_b, []).append({"sender": id_b, "message": message})
             except ValueError as e:
-                # Mensagem E2E inválida 
                 async with client_lock:
-                    history.setdefault("*", []).append( {"sender": "*", "message": f"Mensagem recebida inválida: {e}"})
+                    history.setdefault("*", []).append(
+                        {"sender": "*", "message": f"Mensagem recebida inválida: {e}"}
+                    )
+
 
 if __name__ == "__main__":
     asyncio.run(main())

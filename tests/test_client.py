@@ -4,8 +4,16 @@ import unittest
 import uuid
 from unittest.mock import patch
 
-from client import PeerData, add_peer, client_lock, send_chat_message
+from client import (
+    AUTH_ERROR_MESSAGES,
+    PeerData,
+    add_peer,
+    client_lock,
+    format_auth_failure,
+    send_chat_message,
+)
 from client_terminal import terminal_chat
+from protocol.constants import AUTH_FAIL_REASONS
 from protocol.crypto import (
     encrypt_e2e_message,
     validate_and_decrypt_frame,
@@ -246,6 +254,59 @@ class TestClientPeerRegistration(unittest.TestCase):
         self.assertEqual(len(writer.frames), 1)
         self.assertEqual(history[peer_id_str][0]["message"], "hi")
         self.assertTrue(any("Você: hi" in frame for frame in screen.frames))
+
+    def test_terminal_chat_displays_authenticated_user_and_peer_email(self):
+        client_id = uuid.uuid4().bytes
+        peer_id = uuid.uuid4().bytes
+        sk, _ = generate_key_pair()
+        _, peer_pk = generate_key_pair()
+        peer_id_str = str(uuid.UUID(bytes=peer_id))
+        peers: dict[str, PeerData] = {}
+        writer = MemoryWriter()
+        history = {}
+        screen = MemoryScreen(["q"])
+
+        with (
+            patch("client.peers", peers),
+            patch("client.history", history),
+            patch("client_terminal.curses.initscr", return_value=screen),
+            patch("client_terminal.curses.noecho"),
+            patch("client_terminal.curses.cbreak"),
+            patch("client_terminal.curses.nocbreak"),
+            patch("client_terminal.curses.echo"),
+            patch("client_terminal.curses.endwin"),
+            patch("client_terminal.locale.setlocale"),
+        ):
+            async def run_chat():
+                await add_peer(
+                    peer_id_str,
+                    peer_id,
+                    serialize_public_key(peer_pk),
+                    client_id,
+                    sk,
+                    self.salt_srv,
+                    email="bob@example.com",
+                )
+                await terminal_chat(
+                    writer,
+                    client_id,
+                    peers,
+                    history,
+                    client_lock,
+                    send_chat_message,
+                    user_email="alice@example.com",
+                )
+
+            asyncio.run(run_chat())
+
+        self.assertTrue(any("alice@example.com" in frame for frame in screen.frames))
+        self.assertTrue(any("bob@example.com" in frame for frame in screen.frames))
+
+    def test_every_auth_fail_reason_has_friendly_ptbr_message(self):
+        for reason in AUTH_FAIL_REASONS:
+            self.assertIn(reason, AUTH_ERROR_MESSAGES)
+            msg = format_auth_failure(reason)
+            self.assertTrue(len(msg) > 10)
 
 
 if __name__ == "__main__":

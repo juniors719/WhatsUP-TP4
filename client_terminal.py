@@ -6,9 +6,21 @@ import uuid
 from collections.abc import Awaitable, Callable, Mapping
 from typing import TypedDict
 
+
 class MessageEntry(TypedDict):
     sender: str
     message: str
+
+
+def _peer_display_label(peer_id: str, peers: Mapping[str, object]) -> str:
+    """Formata a identidade exibida do peer (e-mail + id curto), mantendo roteamento por UUID."""
+    peer_info = peers.get(peer_id)
+    if isinstance(peer_info, Mapping):
+        email = str(peer_info.get("email", "")).strip()
+        if email:
+            return f"{email} ({peer_id[:8]})"
+    return peer_id
+
 
 async def terminal_chat(
     writer: asyncio.StreamWriter,
@@ -20,6 +32,7 @@ async def terminal_chat(
         [asyncio.StreamWriter, bytes, str, str],
         Awaitable[None],
     ],
+    user_email: str = "",
 ) -> None:
     """Executa a interface de chat no terminal."""
     locale.setlocale(locale.LC_ALL, "")
@@ -38,6 +51,9 @@ async def terminal_chat(
         while True:
             async with client_lock:
                 peer_ids = sorted(peers)
+                peer_labels = {
+                    pid: _peer_display_label(pid, peers) for pid in peer_ids
+                }
                 if peer_ids:
                     selected_peer = min(selected_peer, len(peer_ids) - 1)
                 else:
@@ -62,6 +78,8 @@ async def terminal_chat(
                 conversation,
                 input_buffer,
                 notice,
+                user_email=user_email,
+                peer_labels=peer_labels,
             )
             notice = ""
 
@@ -123,6 +141,9 @@ def _draw_terminal(
     conversation: list[MessageEntry],
     input_buffer: str,
     notice: str,
+    *,
+    user_email: str = "",
+    peer_labels: Mapping[str, str] | None = None,
 ) -> None:
     screen.erase()
     height, width = screen.getmaxyx()
@@ -131,13 +152,17 @@ def _draw_terminal(
         screen.refresh()
         return
 
+    labels = peer_labels or {}
     client_id_str = str(uuid.UUID(bytes=client_id))
-    _add_line(
-        screen,
-        0,
-        f"WhatsUp | {client_id_str} | online: {len(peer_ids)}",
-        width,
-    )
+    if user_email:
+        header = (
+            f"WhatsUp | {user_email} ({client_id_str[:8]}) "
+            f"| TLS 1.3 + E2E | online: {len(peer_ids)}"
+        )
+    else:
+        header = f"WhatsUp | {client_id_str} | online: {len(peer_ids)}"
+    _add_line(screen, 0, header, width)
+
     if active_peer is None:
         _add_line(screen, 1, "↑/↓ selecionar  Enter conversar  q sair", width)
         _add_line(screen, 2, "-" * (width - 1), width)
@@ -146,16 +171,18 @@ def _draw_terminal(
             _add_line(screen, 3, "Aguardando outros peers entrarem...", width)
         else:
             first_peer = max(0, min(selected_peer - rows + 1, len(peer_ids) - rows))
-            visible_peers = peer_ids[first_peer:first_peer + rows]
+            visible_peers = peer_ids[first_peer : first_peer + rows]
             for offset, peer_id in enumerate(visible_peers):
                 index = first_peer + offset
                 marker = ">" if index == selected_peer else " "
-                _add_line(screen, 3 + offset, f"{marker} {peer_id}", width)
+                display_name = labels.get(peer_id, peer_id)
+                _add_line(screen, 3 + offset, f"{marker} {display_name}", width)
     else:
+        active_label = labels.get(active_peer, active_peer)
         _add_line(
             screen,
             1,
-            f"Conversa com {active_peer} | Esc voltar | /sair encerrar",
+            f"Conversa com {active_label} | Esc voltar | /sair encerrar",
             width,
         )
         _add_line(screen, 2, "-" * (width - 1), width)
@@ -164,7 +191,10 @@ def _draw_terminal(
         for entry in conversation:
             sender = entry["sender"]
             message = entry["message"]
-            label = "Você" if sender == client_id_str else sender
+            if sender == client_id_str:
+                label = "Você"
+            else:
+                label = labels.get(sender, sender)
             prefix = f"{label}: "
             lines = textwrap.wrap(
                 prefix + message,
