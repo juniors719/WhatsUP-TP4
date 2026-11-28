@@ -175,14 +175,20 @@ class TestAdministrativeFrames(unittest.TestCase):
 
     def test_replay_is_rejected_across_two_client_connections(self):
         client_private_key, _ = generate_key_pair()
-        frame = self.frame(ADMIN_JOIN, 1)
-        old_frame = self.frame(ADMIN_JOIN, 0)
+        first_frame = self.frame(ADMIN_JOIN, 0)
+        second_frame = self.frame(ADMIN_JOIN, 1)
         peer_id_str = str(uuid.UUID(bytes=self.announced_id))
         peers = {}
 
-        async def receive_once():
+        async def receive_initial():
             await apply_admin_frame(
-                frame,
+                first_frame,
+                self.recipient_id,
+                client_private_key,
+                self.cert_path,
+            )
+            await apply_admin_frame(
+                second_frame,
                 self.recipient_id,
                 client_private_key,
                 self.cert_path,
@@ -192,12 +198,12 @@ class TestAdministrativeFrames(unittest.TestCase):
             patch("client.peers", peers),
             patch("client.history", {}),
         ):
-            asyncio.run(receive_once())
+            asyncio.run(receive_initial())
             peers.clear()
             with self.assertRaisesRegex(ValueError, "replay rejected"):
                 asyncio.run(
                     apply_admin_frame(
-                        old_frame,
+                        first_frame,
                         self.recipient_id,
                         client_private_key,
                         self.cert_path,
