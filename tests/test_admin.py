@@ -16,6 +16,8 @@ from protocol.admin import (
     verify_admin_frame,
 )
 from protocol.constants import (
+    ADMIN_EMAIL_LENGTH_SIZE,
+    ADMIN_HEADER_FORMAT,
     ADMIN_HEADER_SIZE,
     ADMIN_MIN_FRAME_SIZE,
     ADMIN_SIGNATURE_LENGTH_SIZE,
@@ -45,7 +47,7 @@ class TestAdministrativeFrames(unittest.TestCase):
         _, peer_public_key = generate_key_pair()
         self.peer_public_key = serialize_public_key(peer_public_key)
 
-    def frame(self, announcement_type=ADMIN_JOIN, seq_admin=0):
+    def frame(self, announcement_type=ADMIN_JOIN, seq_admin=0, email=""):
         public_key = (
             b"\x00" * 32
             if announcement_type == ADMIN_LEAVE
@@ -59,14 +61,16 @@ class TestAdministrativeFrames(unittest.TestCase):
             self.recipient_id,
             public_key,
             self.salt_srv,
+            email=email,
         )
 
     def test_admin_frame_size_constants_match_generated_rsa_signature(self):
         frame = self.frame()
+        sig_len_offset = ADMIN_HEADER_SIZE + ADMIN_EMAIL_LENGTH_SIZE
         signature_size = int.from_bytes(
             frame[
-                ADMIN_HEADER_SIZE:
-                ADMIN_HEADER_SIZE + ADMIN_SIGNATURE_LENGTH_SIZE
+                sig_len_offset:
+                sig_len_offset + ADMIN_SIGNATURE_LENGTH_SIZE
             ],
             "big",
         )
@@ -74,6 +78,60 @@ class TestAdministrativeFrames(unittest.TestCase):
         self.assertEqual(ADMIN_HEADER_SIZE, 94)
         self.assertEqual(signature_size, RSA_SIGNATURE_SIZE)
         self.assertEqual(len(frame), ADMIN_MIN_FRAME_SIZE)
+
+    def test_admin_frame_carries_signed_email_and_rejects_email_tampering(self):
+        email = "alice@example.com"
+        join_frame = self.frame(ADMIN_JOIN, 0, email=email)
+        leave_frame = self.frame(ADMIN_LEAVE, 1, email=email)
+
+        join = verify_admin_frame(
+            join_frame, self.cert_path, self.recipient_id, self.salt_srv
+        )
+        leave = verify_admin_frame(
+            leave_frame, self.cert_path, self.recipient_id, self.salt_srv
+        )
+        self.assertEqual(join.email, email)
+        self.assertEqual(leave.email, email)
+
+        # Adulterar 1 byte dentro do e-mail deve invalidar a assinatura RSA-PSS
+        tampered = bytearray(join_frame)
+        email_offset = ADMIN_HEADER_SIZE + ADMIN_EMAIL_LENGTH_SIZE
+        tampered[email_offset] ^= 0x01
+        with self.assertRaises((ValueError, InvalidSignature)):
+            verify_admin_frame(
+                bytes(tampered), self.cert_path, self.recipient_id, self.salt_srv
+            )
+
+    def test_legacy_v1_admin_frame_is_rejected(self):
+        import struct
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives.asymmetric.utils import Prehashed
+        from protocol.admin import ADMIN_MAGIC
+
+        v1_material = struct.pack(
+            ADMIN_HEADER_FORMAT,
+            ADMIN_MAGIC,
+            1,  # versão 1 legada (TP3 sem e-mail)
+            ADMIN_JOIN,
+            0,
+            self.announced_id,
+            self.recipient_id,
+            self.peer_public_key,
+            self.salt_srv,
+        )
+        digest = hashes.Hash(hashes.SHA256())
+        digest.update(v1_material)
+        sig = self.private_key.sign(
+            digest.finalize(),
+            padding.PSS(mgf=padding.MGF1(hashes.SHA256()), salt_length=padding.PSS.MAX_LENGTH),
+            Prehashed(hashes.SHA256()),
+        )
+        v1_frame = v1_material + len(sig).to_bytes(2, "big") + sig
+        with self.assertRaisesRegex(ValueError, "versão válida|muito curto"):
+            verify_admin_frame(
+                v1_frame, self.cert_path, self.recipient_id, self.salt_srv
+            )
 
     def test_valid_join_and_leave(self):
         join = verify_admin_frame(
