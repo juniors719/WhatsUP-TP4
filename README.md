@@ -1,305 +1,215 @@
-# WhatsUp - Sistema de Mensageria Multi-Cliente (E2E)
+# WhatsUp (TP4) — Sistema de Mensageria Segura com TLS 1.3 + OAuth 2.0 / OIDC + E2E
 
 ## Visão geral
 
-O WhatsUp é uma aplicação de mensageria com criptografia ponta a ponta (E2E). Clientes trocam mensagens cifradas, 
-enquanto o servidor atua como relay: ele gerencia conexões e encaminha frames, mas não
-decifra o conteúdo das mensagens.
+O **WhatsUp TP4** estende o sistema de mensageria ponta a ponta (E2E) do Trabalho Prático 3 adicionando duas novas camadas de segurança **sem alterar o modelo E2E**:
+
+1. **Canal de transporte protegido por TLS 1.3 obrigatório** (certificado X.509 emitido por AC pública — **Let's Encrypt** — com verificação de cadeia e hostname no cliente).
+2. **Autenticação e autorização real de usuários via OAuth 2.0 / OpenID Connect (Google)** usando **Authorization Code + PKCE (S256)**, servidor HTTP local de callback com páginas HTML de retorno e validação completa de ID Token (JWT) via **JWKS do Google** no servidor.
+
+O servidor continua atuando apenas como **relay** para mensagens E2E: ele valida a identidade Google e encaminha os frames cifrados, mas **não consegue decifrar o conteúdo das mensagens**.
 
 ![](/public/whatsup-logo.png)
 
-### Garantias
+### Garantias de segurança
 
-1. **Confidencialidade:** AES-128-GCM (cifragem simétrica) cifra o conteúdo das mensagens e somente o alvo pode decifrar.
-2. **Integridade:** a tag de autenticação do AES-GCM detecta adulterações;
-3. **Autenticidade:** o servidor é autenticado pelos clientes.
-4. **Proteção contra replay:** contadores de sequência por direção rejeitam mensagens repetidas ou "futuras".
-
-
-## Navegação
-
-- [Visão geral e garantias](#visao-geral)
-- [Execução](#execucao)
-- [Como acompanhar as fases no código](#como-acompanhar-as-fases-no-codigo)
-- [Diagrama de sequência](#diagrama-de-sequencia)
-- [FASE 0: Credenciais do servidor](#fase-0-credenciais-servidor)
-- [FASE 1: Registro do cliente](#fase-1-registro-cliente)
-- [FASE 2: Handshake do servidor](#fase-2-handshake-servidor)
-- [FASE 3: Validação do handshake](#fase-3-validacao-do-handshake-cliente)
-- [FASE 4: Registro e anúncio de peers](#fase-4-registro-na-sessao-e-anuncio-dos-peers-servidor)
-- [FASE 5: Derivação das chaves E2E](#fase-5-derivacao-das-chaves-e2e)
-- [FASE 6: Cifragem E2E com AES-128-GCM](#fase-6-cifragem-e2e-com-aes-128-gcm)
-- [FASE 7: Recepção, anti-replay e decifragem](#fase-7-recepcao-anti-replay-e-decifragem-cliente-b)
+1. **Segurança no transporte (TLS 1.3):** oculta metadados (`id_token`, `client_id`, `pk_C`, e-mail e framing TCP) contra sniffing e MITM no canal cliente↔servidor.
+2. **Identidade real e controle de acesso (OAuth 2.0 / OIDC):** apenas usuários autenticados pelo Google com e-mail verificado (`email_verified = true`) e aprovados pelas políticas do servidor (domínio permitido, blocklist por `sub` e limite de sessões simultâneas) podem conectar.
+3. **Confidencialidade e integridade E2E (TP3 preservado):** X25519 + HKDF-SHA256 + AES-128-GCM (AEAD) garante que apenas o destinatário decifra e detecta adulterações (`InvalidTag`).
+4. **Defesa em profundidade:** a assinatura RSA-PSS interna do TP3 (`certs/server.crt`) continua ativa dentro do túnel TLS 1.3 para autenticar o handshake interno e os anúncios administrativos v2 (incluindo o e-mail dos peers).
+5. **Sigilo perfeito e anti-replay:** chaves efêmeras X25519 por sessão e contadores monotônicos (`seq_send`, `seq_recv`) + `nonce = IV_base(4B) || seq_no(8B)`.
 
 ---
 
-## Execução
+## Dois certificados distintos
 
+O TP4 utiliza **dois certificados com papéis independentes** — não os troque de lugar:
 
-```bash
-python3 -m pip install cryptography
+| Certificado | Emissor | Onde vive | Para quê |
+|---|---|---|---|
+| `certs/server.crt` | Autoassinado (`tools/generate_certificate.py`) | Gerado pelo servidor e pinado no cliente | Assinatura RSA-PSS do handshake interno e anúncios administrativos (defesa em profundidade herdada do TP3) |
+| `certs/tls/fullchain.pem` + `certs/tls/privkey.pem` | **Let's Encrypt** (AC pública) | Servidor TLS (`CERT_DIR`) | Túnel **TLS 1.3** de transporte (TP4), validado pela cadeia padrão de ACs do sistema operacional + verificação de hostname |
+
+> **Nota sobre cipher suites no TLS 1.3:** a suite recomendada pelo enunciado (`TLS_AES_128_GCM_SHA256`) é obrigatória na RFC 8446 e negociada por padrão pelo OpenSSL quando `minimum_version = ssl.TLSVersion.TLSv1_3` está ativo.
+
+---
+
+## Diagrama de sequência (TP4)
+
+```mermaid
+sequenceDiagram
+    participant C as Cliente (Terminal + Loopback HTTP)
+    participant G as Google Identity (OAuth 2.0 / OIDC)
+    participant S as Servidor (TLS 1.3 + Relay)
+
+    C->>G: 1. Abre navegador (PKCE S256, state, nonce, scope=openid email profile)
+    G-->>C: 2. Redirect http://127.0.0.1:<porta>/callback?code=...&state=...
+    C->>C: 3. Valida state e responde Mini HTML (sucesso/erro)
+    C->>G: 4. POST /token (code + code_verifier + client_id + client_secret)
+    G-->>C: 5. id_token (JWT) — cliente confere nonce local
+    C->>S: 6. Conexão TCP + Handshake TLS 1.3 (Let's Encrypt + hostname verificado)
+    C->>S: 7. Frame AUTH (token_len || id_token || nonce)
+    S->>S: 8. Valida JWKS/RS256, iss, aud, exp, iat, nonce, email_verified + políticas
+    S-->>C: 9. Frame AUTH_OK (email) [ou AUTH_FAIL (reason) + close]
+    C->>S: 10. Registro TP3 (client_id + pk_C) — dentro do túnel TLS
+    S-->>C: 11. Handshake TP3 (server.crt + assinatura RSA-PSS + salt_srv)
+    S-->>C: 12. Anúncio Admin v2 assinado (id + pk + email)
+    C->>C: 13. Derivação E2E (X25519 + HKDF) e mensagens AES-128-GCM (inalterado)
 ```
-```bash
-python3 server.py
-```
-```bash
-python3 -m unittest discover -s tests
+
+---
+
+## Configuração e execução
+
+### 1. Instalação das dependências
+
+**Windows (PowerShell):**
+```powershell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-
-Para uma demonstração  de que o relay não possui a chave AES E2E,
-execute:
+**Linux / macOS:**
 ```bash
-python -m tools.demo_e2e_server_cannot_decrypt
+python3 -m venv venv
+source venv/bin/activate
+python3 -m pip install -r requirements.txt
 ```
 
-O script simula uma mensagem entre dois clientes, entrega ao "relay" apenas
-o frame e tenta decifrá-lo sem a chave derivada. A tentativa falha com
-`InvalidTag`. 
+### 2. Configurar credenciais Google OAuth 2.0 / OIDC
+
+1. Acesse [Google Cloud Console](https://console.cloud.google.com/) e crie um projeto (ex.: `whatsup-tp4`).
+2. Vá em **APIs e Serviços → Tela de consentimento OAuth → Externo**, preencha nome do app e e-mails de contato (`openid`, `email` e `profile` são escopos básicos).
+3. Cadastre os **usuários de teste** (todos os e-mails Google que farão login na demonstração).
+4. Vá em **Credenciais → Criar credenciais → ID do cliente OAuth → Tipo: Aplicativo para desktop**.
+5. Copie o `Client ID` e `Client Secret` para o arquivo `.env` local (nunca commite o `.env`).
+
+### 3. Domínio público (DuckDNS) e certificado Let's Encrypt
+
+1. Crie um subdomínio gratuito em `duckdns.org` (ex.: `meuwhatsup.duckdns.org`) apontando para o IP público do servidor e libere/encaminhe a porta **8443** até o servidor.
+2. Emita o certificado X.509 com **Certbot**:
+   - **Rota A (HTTP-01, porta 80 temporária):**
+     ```bash
+     sudo certbot certonly --standalone -d meuwhatsup.duckdns.org --agree-tos -m SEU_EMAIL -n
+     ```
+   - **Rota B (DNS-01 com DuckDNS, dispensa porta 80):**
+     ```bash
+     pip install certbot-dns-duckdns
+     echo "dns_duckdns_token = SEU_TOKEN" > ~/duckdns.ini && chmod 600 ~/duckdns.ini
+     sudo certbot certonly --dns-duckdns -d meuwhatsup.duckdns.org --dns-duckdns-credentials ~/duckdns.ini
+     ```
+3. Copie `fullchain.pem` e `privkey.pem` para `certs/tls/` (já protegido pelo `.gitignore`):
+   ```bash
+   mkdir -p certs/tls
+   sudo cp /etc/letsencrypt/live/meuwhatsup.duckdns.org/fullchain.pem certs/tls/
+   sudo cp /etc/letsencrypt/live/meuwhatsup.duckdns.org/privkey.pem certs/tls/
+   ```
+   *(No Windows, você pode emitir em uma VPS/WSL Linux ou via `win-acme` / `certbot` e copiar `fullchain.pem` e `privkey.pem` para `certs\tls\`.)*
+4. Para renovação automática no Linux, configure um deploy hook em `/etc/letsencrypt/renewal-hooks/deploy/whatsup-copy.sh`.
+
+### 4. Criar o arquivo `.env`
+
+Copie `.env.example` para `.env` e preencha os valores reais:
+
+```powershell
+Copy-Item .env.example .env
+```
+
+Principais variáveis:
+- `WHTS_DOMAIN`: domínio público do certificado Let's Encrypt (usado em `server_hostname` no cliente).
+- `WHTS_TLS_PORT`: porta TLS 1.3 (padrão `8443`).
+- `WHTS_BIND`: endereço de escuta do servidor (padrão `0.0.0.0`).
+- `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET`: credenciais OAuth Desktop do Google.
+- `ALLOWED_EMAIL_DOMAINS`: domínios permitidos separados por vírgula (vazio libera qualquer domínio com `email_verified=true`).
+- `BLOCKED_GOOGLE_SUBS`: lista de `sub` bloqueados.
+- `MAX_SESSIONS_PER_USER`: máximo de conexões simultâneas por usuário (padrão `2`).
+
+### 5. Executar servidor, clientes e testes
+
+```powershell
+# Suíte completa de testes automatizados (TP3 + TP4, 100% offline)
+python -m unittest discover -s tests -v
+
+# Iniciar o servidor TLS 1.3
+python server.py
+
+# Iniciar clientes (em terminais separados; abre navegador para login Google)
+python client.py
+```
 
 ---
 
 ## Como acompanhar as fases no código
 
-As fases do protocolo estão implementadas em mais de um arquivo. Use este mapa.
-
 | Fase | Caminho no código |
 |---|---|
-| 0 - Credenciais do servidor | `server.main()` chama `generate_server_credentials()`|
-| 1 - Registro do cliente | `client.main()` gera o ID e o par X25519, monta o registro e chama `send_frame()` em `protocol/framing.py`. |
-| 2 - Handshake do servidor | `server.handle_client()` chama `server.registration()`, que usa `create_server_handshake_response()` em `protocol/handshake.py`. |
-| 3 - Validação do handshake | `client.main()` verifica a resposta com `verify_server_handshake_response()` em `protocol/handshake.py`. |
-| 4 - Anúncio de peers | `server.registration()` envia anúncios assinados; `client.apply_admin_frame()` valida com `verify_admin_frame()` em `protocol/admin.py`. |
-| 5 - Derivação das chaves E2E | `client.apply_admin_frame()` chama `client.add_peer()`, que usa `derive_e2e_keys()` em `protocol/crypto.py`. |
-| 6 - Envio de mensagem | `client.send_chat_message()` chama `encrypt_e2e_message()` e depois `send_frame()`. |
-| 7 - Recepção de mensagem | `client.receive_messages()` chama `validate_and_decrypt_frame()` em `protocol/crypto.py`. |
+| 0 — Credenciais RSA internas (defesa em profundidade) | `server.main()` chama `generate_server_credentials()` em `tools/generate_certificate.py`. |
+| 1 — Login Google OAuth 2.0 + PKCE (S256) | `client.main()` executa `run_login()` em `protocol/auth.py` (PKCE, `LoopbackCallbackServer` com mini HTML e troca do código). |
+| 2 — Túnel TLS 1.3 obrigatório | `protocol/tls.py` (`server_context()` e `client_context()`); usado em `server.main()` e `client.connect_tls()`. |
+| 3 — Frame AUTH e validação OIDC/JWKS + políticas | `protocol/auth_frames.py` (wire format AUTH/AUTH_OK/AUTH_FAIL) + `protocol/jwt_validation.py` (`validate_id_token()`, `authorize_user()`) + `server.authenticate_connection()`. |
+| 4 — Registro e handshake RSA-PSS (dentro do TLS) | `client.main()` envia `id + pk_C`; `server.registration()` responde com `create_server_handshake_response()` (`protocol/handshake.py`). |
+| 5 — Anúncio assinado de peers v2 (com e-mail) | `protocol/admin.py` (`ADMIN_VERSION = 2`, assinatura RSA-PSS cobrindo o e-mail) + `client.apply_admin_frame()`. |
+| 6 — Derivação E2E (TP3 intocado) | `client.add_peer()` chama `derive_e2e_keys()` em `protocol/crypto.py` (X25519 + HKDF-SHA256). |
+| 7 — Cifragem, relay e anti-replay E2E (TP3 intocado) | `client.send_chat_message()` → `encrypt_e2e_message()`; `server.handle_client()` encaminha sem decifrar; `client.receive_messages()` → `validate_and_decrypt_frame()`. |
+| UI Terminal | `client_terminal.py` exibe e-mail autenticado, indicador TLS 1.3 + E2E e lista de peers por e-mail mantendo roteamento E2E por UUID. |
 
-`client_terminal.py` contém a interface curses e o tratamento das teclas. Ela
-recebe estado e a função de envio do `client.py`; assim, a apresentação fica
-separada da lógica de protocolo e criptografia.
+---
 
-## Diagrama de sequência
+## Detalhes técnicos das camadas do TP4
 
+### FASE TLS 1.3 (`protocol/tls.py`)
+- O servidor usa `ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)` com `minimum_version = ssl.TLSVersion.TLSv1_3` e carrega `fullchain.pem` + `privkey.pem`. O listener TCP plano foi removido.
+- O cliente usa `ssl.create_default_context()` com `minimum_version = ssl.TLSVersion.TLSv1_3`, `check_hostname = True`, `verify_mode = ssl.CERT_REQUIRED` e `server_hostname = WHTS_DOMAIN`.
 
-![Diagrama de sequência do protocolo WhatsUp](/public/DiagramaDeSequencia-WhatsUP.svg)
+### FASE OAuth 2.0 / OIDC (`protocol/auth.py`, `protocol/auth_frames.py`, `protocol/jwt_validation.py`)
+- **Cliente:** gera `code_verifier` (RFC 7636), `code_challenge` (S256), `state` (anti-CSRF) e `nonce` (43 chars ASCII), sobe servidor loopback efêmero em `http://127.0.0.1:<porta>/callback`, abre o navegador na página do Google com `scope=openid email profile`, recebe o `code`, troca no endpoint `/token` com `code_verifier` e envia `AUTH(id_token, nonce)` **somente após** o túnel TLS 1.3 estar estabelecido.
+- **Wire format AUTH** (prefixado por 4 bytes big-endian, limite `MAX_AUTH_PAYLOAD = 8192`):
+  - `AUTH` (C → S): `token_len(4B) || id_token(UTF-8) || nonce(43B ASCII)`
+  - `AUTH_OK` (S → C): `0x01 || email_len(4B) || email(UTF-8)`
+  - `AUTH_FAIL` (S → C): `0x00 || reason_len(4B) || reason(UTF-8)`
+- **Servidor:** valida assinatura RS256 via `PyJWKClient` (cacheado em thread separada via `asyncio.to_thread`), `exp`, `iat` (rejeita futuro além do leeway de 60s e tokens antigos), `aud == GOOGLE_CLIENT_ID`, `iss in {"accounts.google.com", "https://accounts.google.com"}`, `nonce` e `email_verified is True`. Em seguida aplica as políticas (`ALLOWED_EMAIL_DOMAINS`, `BLOCKED_GOOGLE_SUBS`, `MAX_SESSIONS_PER_USER`) e associa `client_id` (UUIDv4) ↔ `google_sub` ↔ `email` na tabela `sessions`.
+- **Higiene de dados:** nenhum `id_token` é impresso em logs ou salvo em disco.
 
-## FASE 0: Credenciais (Servidor)
+---
 
-O WhatsUp usa dois tipos de criptografia:
+## Demonstração prática (Apresentação)
 
-- **Assimétrica:** usa um par de chaves pública e privada. Nesta fase, o
-  servidor usa RSA. X25519 também usa chaves
-  assimétricas, mas para os peers derivarem um segredo compartilhado na FASE 5.
-- **Simétrica:** usa a mesma chave secreta para cifrar e decifrar. 
+Execute os utilitários abaixo para validar e apresentar cada requisito do TP4:
 
-![](/public/Criptografias.png)
+```powershell
+# 1. Ver o roteiro completo da apresentação
+python -m tools.demo_tp4
 
-O `server.crt` é um certificado X.509 autoassinado que contém a chave pública RSA
-do servidor e sua identidade. É público e pode ser compartilhado.
-A chave privada correspondente é usada para assinar o handshake e não deve ser compartilhada.
+# 2. Executar demonstração local automatizada (TLS 1.3 + OIDC simulado + E2E + rejeições)
+python -m tools.demo_tp4 --local-demo
 
-Durante cada inicialização, `server.py` chama
-`generate_server_credentials()`, que gera um novo par RSA e grava o certificado
-público em `certs/server.crt`. A chave privada fica apenas em memória.
+# 3. Provar que o servidor/relay não consegue decifrar mensagens E2E (InvalidTag)
+python -m tools.demo_e2e_server_cannot_decrypt
 
-O cliente compara o certificado recebido no handshake com `certs/server.crt` e
-usa a chave pública nele contida para verificar a assinatura RSA-PSS. 
-
-## FASE 1: Registro (Cliente)
-
-Quando um cliente é iniciado:
-
-1. **Gera seu id:** um UUID
-2. **Gera par de chaves X25519:** `sk_a` (privada) e `pk_a` (pública). São efêmeras: nascem e morrem com esta execução do cliente.
-3. Conecta ao servidor.
-4. **Envia o frame de registro:** `Pre(4B) || id_a(16B) || pk_a(32B)`. 
-- **Prefixo:** informa, em 4 bytes, o tamanho do payload que vem depois dele.
-
-**FRAME**: O TCP é um fluxo de bytes sem fronteiras de mensagem. Por isso todo frame começa com `Pre`, um prefixo de **4 bytes big-endian** declarando o tamanho do payload. 
-
-
-## FASE 2: Handshake (Servidor)
-
-Assim que o registro chega, o servidor responde provando quem é:
-
-1. Recebe `id_a` e `pk_a`.
-2. **Gera um `salt` aleatório** para esta sessão.
-4. **Monta o material do handshake:** `pk_S || pk_a || id_a || salt`.
-5. **Calcula** `H = SHA256(material)` e assina `H` com **RSA-PSS**, usando sua chave privada.
-6. **Responde ao cliente:** `(certificado, assinatura, salt)`.
-
-
-### Conceito: assinatura digital
-
-Com RSA-PSS, o servidor usa sua chave **privada** para gerar uma assinatura
-associada ao material do handshake. O cliente usa a
-chave **pública** correspondente para verificar se a assinatura confere com
-esse material.
-
-
-**Assinatura não é criptografia:** Quando o servidor calcula
-`H = SHA256(pk_S || pk_C || client_id || salt_srv)` e assina esse com a
-chave privada, ele não cifra os dados originais. A
-assinatura permite verificar a integridade e a correspondência com a chave
-pública do certificado; o material e o certificado trafegam em claro junto
-dela.
-
-A resposta do handshake contém:
-
-```text
-[tamanho do certificado] ||
-[server.crt (contendo pk_S)] ||
-[tamanho da assinatura] ||
-[assinatura] ||
-[salt_srv]
+# 4. Provar que usuário não autenticado / token adulterado é rejeitado
+python -m tools.tampered_token              # contra servidor real (.env)
+python -m tools.tampered_token --local-demo # demonstração offline local
 ```
 
-**Salt**: valor aleatório usado como "tempero". Para que o mesmo material produza resultados diferentes em sessões diferentes. 
+### Validando TLS 1.3 e ocultação de metadados
 
-## FASE 3: Validação do handshake (Cliente)
+- **Conferir cadeia Let's Encrypt e TLS 1.3:**
+  ```bash
+  openssl s_client -connect seu-dominio.duckdns.org:8443 -servername seu-dominio.duckdns.org -brief < /dev/null
+  ```
+- **Capturar tráfego com Wireshark / `tshark`:**
+  ```bash
+  tshark -i any -f "tcp port 8443" -d tcp.port==8443,tls
+  ```
+  Todo o tráfego pós-handshake (incluindo `AUTH`, `client_id`, `pk_C` e anúncios com e-mail) aparece como `TLSv1.3 Application Data` opaco.
 
-1. **Compara o certificado:** compara o `cert` recebido com o `certs/server.crt` pinado localmente.
-2. **Extrai `pk_S`** do certificado.
-3. **Remonta o material:** `pk_S || pk_a || id_a || salt` 
-4. **Verifica a assinatura** RSA-PSS com `pk_S`. Inválida → **conexão encerrada**.
+---
 
-## FASE 4: Registro na sessão e anúncio dos peers (Servidor)
+## Conformidade com o modelo E2E do TP3
 
-Com o handshake validado, o servidor integra o cliente à rede:
-
-1. Sob a `sessions_lock` (`asyncio.Lock`) registra a sessão
-2. Envia o número de peers online e os dados de cada um.
-3. A partir daqui o Cliente A sabe quem está online e com quais chaves públicas.
-
-Os anúncios de peers também são assinados pelo servidor e verificados com o
-certificado pinado.
-
-## FASE 5: Derivação das chaves E2E
-
-Cada cliente, ao conhecer um peer, executa independentemente, e chegando ao mesmo resultado:
-
-1. **Calcula o segredo compartilhado:** `Z = sk.exchange(pk_do_peer)` com X25519. O Cliente A usa `sk_a` com `pk_b`; o Cliente B usa `sk_b` com `pk_a`. Ambos obtêm o mesmo segredo `Z`
-2. **Deriva as duas chaves de direção com HKDF:**
-   - `key_A2B = HKDF(salt=pair_salt, info=b"A2B", length=16)`
-   - `key_B2A = HKDF(salt=pair_salt, info=b"B2A", length=16)`
-3. **Define o papel pelo menor id:** se meu id < id do peer, sou o "A" deste par → `key_send = key_A2B` e `key_recv = key_B2A`; senão, o contrário. 
-4. **Gera o `IV_base_send`:** 4 bytes aleatórios, a base dos nonces desta direção.
-
-### Conceito: Diffie–Hellman
-
-**Como duas partes que nunca se falaram criam um segredo comum, olhando apenas mensagens públicas?**
-
-No X25519, todos os participantes usam a mesma curva e o mesmo gerador. 
-
-```text
-pk_A = sk_A · G
-pk_B = sk_B · G
-```
-Para obter o segredo compartilhado, cada lado combina seu escalar privado com a chave pública recebida:
-
-```text
-Alice: Z_AB = sk_A · pk_B
-Bob:   Z_AB = sk_B · pk_A
-```
-
-Ambos chegam ao mesmo ponto:
-
-```text
-sk_A · (sk_B · G) = sk_B · (sk_A · G)
-```
-
-A figura abaixo ilustra a mesma ideia com o DH clássico usando `mod p`. 
-![](/public/dh.png)
-
-
-HKDF transforma o segredo em material de chave apropriado, usando um salt e rótulos (`info`) para separar as chaves de cada direção. Ao contrário do Argon2, que é voltado
-para derivação de chaves a partir de senhas e é deliberadamente custoso, HKDF é uma função rápida para derivar chaves de um segredo de entrada já forte.
-
-Suponha:
-- ID de Alice: `10`
-- ID de Bob: `20`
-- Ambos calculam o mesmo segredo ECDH: `Z`
-- Ambos usam o mesmo `pair_salt`
-
-A partir desses mesmos dados, os dois clientes derivam as mesmas duas chaves:
-
-```text
-key_A2B = 1111
-key_B2A = 2222
-```
-
-Em `derive_e2e_keys`, o menor ID determina a direção. Alice tem o ID menor, então:
-
-| Cliente | `key_send` | `key_recv` |
-|---|---:|---:|
-| Alice (ID `10`) | `1111` (`key_A2B`) | `2222` (`key_B2A`) |
-| Bob (ID `20`) | `2222` (`key_B2A`) | `1111` (`key_A2B`) |
-
-Assim:
-
-- Quando Alice envia para Bob, cifra com `1111`; Bob recebe e decifra com `1111`.
-- Quando Bob envia para Alice, cifra com `2222`; Alice recebe e decifra com `2222`.
-
-![](/public/diagramaChaves.png)
-
-
-## FASE 6: Cifragem E2E com AES-128-GCM
-
-Com as chaves key_send e key_recv em mãos, o cliente A escreve para B:
-
-1. **Constrói o nonce:** `nonce = IV_base_send(4B) || seq_send(8B, big-endian)`. O contador embutido garante **nonce nunca repetido**.
-2. **Constrói os dados associados AAD:** `sender_id(16B) || recipient_id(16B) || seq_send(8B)`
-3. **Cifra:** `AESGCM(key_send).encrypt(nonce, plaintext, aad)` → ciphertext com a **tag de 16 B** anexada.
-4. **Envia o frame E2E** ao servidor, endereçado a `id_b`. O servidor **repassa intacto**: não pode ler (não tem a chave) nem adulterar (a tag pega na FASE 7).
-
-### Conceito: AES-GCM e AEAD
-
-O **AES-128-GCM** é um algoritmo de criotigrafia assimétrica **AEAD** (Authenticated Encryption with Associated Data). A tag é o "selo": decifrar com qualquer byte alterado — do ciphertext, do nonce ou do AAD — falha com `InvalidTag`.
-
-**AEAD:**
-  - **Dados associados (AAD)**: são informações que não são criptografadas, mas são incluídas no cálculo para gerar a tag de autenticação.
-  - **Tag de autenticação**: é um código de verificação para garantir integridade.
-  - **Nonce**: valor usado pelo AES-GCM. Não é secreto, mas precisa ser único para cada mensagem.
-
-![](/public/frameE2E.png)
-
-
-## FASE 7: Recepção, anti-replay e decifragem (Cliente B)
-
-O cliente B recebe um frame E2E e executa, nesta ordem:
-
-1. **Validação anti-replay:** exige `seq_no == seq_recv + 1`.
-2. **Decifra:** `AESGCM(key_recv).decrypt(nonce, ciphertext+tag, aad)`.
-3. **`InvalidTag` → mensagem descartada.
-4. **Atualiza o contador:** `seq_recv = seq_no`.
-
-A ordem importa: o anti-replay vem antes da decifragem, para que frames repetidos nem cheguem a decifragem.
-
-### Conceito: ataque de replay e os contadores por direção
-
-**Replay** é o ataque em que o adversário **retransmite um frame legítimo antigo**. A mensagem é autêntica (a tag confere) — e ainda assim é uma mentira ("aprove a transferência", de novo).
-
-Para se defender cada cliente mantém **dois contadores por peer**:
-- `seq_send` começa em **0**, incrementando a cada mensagem.
-- `seq_recv` começa em **-1** e só avança quando chega exatamente o próximo número esperado.
-
-**Exemplo — contadores do Cliente A:**
-
-| Momento | `seq_send` (A) | `seq_recv` (A) | O que acontece |
-|---|---|---|---|
-| Após a FASE 5 | 0 | -1 | espera receber `seq_no` 0 |
-| ENVIA | 0 → 1 | -1 | frame sai com `seq_no` = 0 |
-| RECEBE | 1 | -1 → 0 | esperava 0 ✓; decifra |
-| ENVIA | 1 → 2 | 0 | frame sai com `seq_no` = 1 |
-| RECEBE | 2 | 0 → 1 | esperava 1 ✓; decifra |
-| Atacante reenvia o 1º frame de B | 2 | 1 | esperava 2, veio 0 → **rejeitado** |
-
-**Exemplo — contadores do Cliente B (espelho):**
-
-| Momento | `seq_send` (B) | `seq_recv` (B) | O que acontece |
-|---|---|---|---|
-| Após a FASE 5 | 0 | -1 | espera receber `seq_no` 0 |
-| RECEBE | 0 | -1 → 0 | esperava 0 ✓; decifra |
-| ENVIA | 0 → 1 | 0 | frame sai com `seq_no` = 0 |
-| RECEBE | 1 | 0 → 1 | esperava 1 ✓; decifra |
-| Frame com `seq_no` = 3 "do futuro" | 1 | 1 | esperava 2, veio 3 → **rejeitado** |
+Os módulos centrais do E2E do TP3 permaneceram **inalterados**:
+- `protocol/crypto.py` — X25519 + HKDF-SHA256 + AES-128-GCM, `nonce = IV_base(4B) || seq_no(8B)` e anti-replay estrito (`seq_no == seq_recv + 1`).
+- `protocol/handshake.py` — assinatura RSA-PSS sobre `SHA256(pk_S || pk_C || client_id || salt_srv)` com pinning de `certs/server.crt`.
+- `protocol/keys.py` — geração e serialização raw 32B de chaves X25519.
+- `protocol/framing.py` — framing TCP de 4 bytes big-endian (`MAX_FRAME_SIZE = 4200`).
