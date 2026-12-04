@@ -32,8 +32,7 @@ from protocol.framing import recv_frame, send_frame
 from protocol.handshake import create_server_handshake_response
 from protocol.jwt_validation import AuthError, authorize_user, validate_id_token
 from protocol.keys import deserialize_public_key
-from protocol.tls import server_context
-from tools.generate_certificate import generate_server_credentials
+from protocol.tls import load_server_identity, server_context
 
 
 class SessionData(TypedDict):
@@ -63,7 +62,7 @@ def count_user_sessions(google_sub: str) -> int:
 
 
 # ---------------------------------------------------------------------------------
-# Fase AUTH (TP4): AWAIT_AUTH -> validação OIDC/JWKS + políticas -> AUTH_OK / AUTH_FAIL
+# FASE 3: receber AUTH, validar OIDC/JWKS e políticas e responder AUTH_OK/AUTH_FAIL.
 # ---------------------------------------------------------------------------------
 
 async def authenticate_connection(
@@ -74,7 +73,7 @@ async def authenticate_connection(
     jwks: Any | None = None,
     auth_timeout: float = AUTH_TIMEOUT_SECONDS,
 ) -> tuple[str, str]:
-    """Executa o estado AWAIT_AUTH logo após o handshake TLS 1.3.
+    """Executa a FASE 3 (AUTH/OIDC) logo após o handshake TLS 1.3.
 
     Retorna ``(google_sub, email)`` em caso de sucesso. Em caso de falha, envia
     ``AUTH_FAIL(reason)`` e levanta ``AuthError`` para que a conexão seja fechada.
@@ -139,7 +138,7 @@ async def handle_client(
     jwks: Any | None = None,
     auth_timeout: float = AUTH_TIMEOUT_SECONDS,
 ):
-    """Atende uma conexão TLS 1.3: AWAIT_AUTH -> AWAIT_REGISTRATION -> relay E2E."""
+    """Atende TLS: FASE 3 (AUTH), registro/handshake/anúncios e relay E2E."""
     active_cfg = runtime_cfg if runtime_cfg is not None else load_config()
     peername = writer.get_extra_info("peername")
 
@@ -148,7 +147,7 @@ async def handle_client(
     user_email = ""
 
     try:
-        # Estado 1: AWAIT_AUTH (obrigatório antes do registro TP3)
+        # FASE 3: exige AUTH e valida a identidade OIDC antes de aceitar o registro.
         google_sub, user_email = await authenticate_connection(
             reader,
             writer,
@@ -157,7 +156,7 @@ async def handle_client(
             auth_timeout=auth_timeout,
         )
 
-        # Estado 2: AWAIT_REGISTRATION (handshake ECDHE + RSA-PSS do TP3 dentro do TLS)
+        # FASES 4, 5 e 7: recebe registro, envia handshake e registra/anuncia peers.
         (client_id_str, client_id_bytes, _pk_c_bytes) = await registration(
             reader,
             writer,
@@ -166,7 +165,7 @@ async def handle_client(
             max_sessions_per_user=active_cfg.max_sessions_per_user,
         )
 
-        # Estado 3: Relay E2E inalterado (servidor não decifra mensagens)
+        # Depois do registro, apenas retransmite frames E2E; não decifra mensagens.
         while True:
             payload = await recv_frame(reader)
 
@@ -233,7 +232,7 @@ async def handle_client(
             pass
 
 
-# Fase 2: registro do cliente, handshake RSA-PSS e anúncio de peers com e-mail
+# FASES 4, 5 e 7: receber o registro, enviar o handshake e anunciar peers v2.
 async def registration(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -241,7 +240,7 @@ async def registration(
     email: str = "",
     max_sessions_per_user: int | None = None,
 ):
-    """Executa as Fases 2 e 4: handshake TP3, anúncio de peers com e-mail e registro da sessão."""
+    """Recebe o registro (FASE 4), envia o handshake (FASE 5) e registra/anuncia peers (FASE 7)."""
     if SERVER_PRIV_KEY is None or SERVER_CERT_BYTES is None:
         raise RuntimeError("Credenciais do servidor não foram carregadas")
 
@@ -328,7 +327,7 @@ def _next_admin_seq(session: SessionData) -> int:
 
 
 async def main():
-    """Fase 0 + TLS 1.3: gera credenciais RSA internas e inicia o listener TLS 1.3."""
+    """FASE 0: carrega as credenciais do servidor e inicia o listener TLS 1.3."""
     global SERVER_PRIV_KEY, SERVER_CERT_BYTES
 
     runtime_cfg = load_config()
@@ -337,10 +336,8 @@ async def main():
             "GOOGLE_CLIENT_ID não configurado. Defina no arquivo .env antes de iniciar o servidor."
         )
 
-    # Certificado autoassinado interno (defesa em profundidade do TP3)
-    SERVER_PRIV_KEY, SERVER_CERT_BYTES = generate_server_credentials()
-
-    # Certificado X.509 Let's Encrypt para o túnel TLS 1.3 obrigatório (TP4)
+    # A mesma identidade Let's Encrypt atende ao TLS e às assinaturas internas.
+    SERVER_PRIV_KEY, SERVER_CERT_BYTES = load_server_identity(runtime_cfg.cert_dir)
     tls_ctx = server_context(runtime_cfg.cert_dir)
     srv = await asyncio.start_server(
         lambda r, w: handle_client(r, w, runtime_cfg=runtime_cfg),

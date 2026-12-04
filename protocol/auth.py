@@ -1,7 +1,4 @@
-"""Fluxo OAuth 2.0 + PKCE (S256) com Google Identity e servidor loopback local."""
-
 from __future__ import annotations
-
 import base64
 import hashlib
 import html
@@ -12,7 +9,6 @@ import urllib.parse
 import webbrowser
 from collections.abc import Callable
 from typing import Any
-
 import jwt
 import requests
 
@@ -20,6 +16,7 @@ GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
 OAUTH_SCOPES = "openid email profile"
 
+# Pages HTML de sucesso e erro para o callback do login Google.
 PAGE_OK = """<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -58,6 +55,7 @@ PAGE_OK = """<!DOCTYPE html>
 </html>
 """
 
+# Page HTML erro para o callback do login Google.
 PAGE_ERR = """<!DOCTYPE html>
 <html lang="pt-BR">
 <head>
@@ -102,32 +100,24 @@ PAGE_ERR = """<!DOCTYPE html>
 </html>
 """
 
+#---------------------------------------------------------------------------------
 
 class LoginError(Exception):
-    """Erro durante o fluxo OAuth 2.0 / OIDC no cliente."""
-
     def __init__(self, reason: str, message: str = "") -> None:
         self.reason = reason
         super().__init__(message or reason)
 
-
 def render_error_page(reason: str) -> str:
-    """Renderiza a página HTML de erro escapando o motivo."""
     return PAGE_ERR.replace("{{REASON}}", html.escape(reason))
 
-
 def generate_pkce() -> tuple[str, str, str, str]:
-    """Gera (code_verifier, code_challenge S256, state anti-CSRF, nonce 43B)."""
     verifier = secrets.token_urlsafe(64)
     challenge = (
-        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
-        .rstrip(b"=")
-        .decode("ascii")
+        base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
     )
     state = secrets.token_urlsafe(16)
     nonce = secrets.token_urlsafe(32)
     return verifier, challenge, state, nonce
-
 
 def build_auth_url(
     client_id: str,
@@ -138,7 +128,7 @@ def build_auth_url(
     *,
     auth_endpoint: str = GOOGLE_AUTH_ENDPOINT,
 ) -> str:
-    """Monta a URL de autorização OAuth 2.0 / OIDC com PKCE S256."""
+    """Monta a URL de autorização OAuth 2.0 / OIDC com PKCE"""
     params = {
         "response_type": "code",
         "client_id": client_id,
@@ -152,9 +142,8 @@ def build_auth_url(
     }
     return f"{auth_endpoint}?{urllib.parse.urlencode(params)}"
 
-
 class LoopbackCallbackServer:
-    """Servidor HTTP efêmero em 127.0.0.1:0 para receber o redirect OAuth."""
+    """Servidor HTTP em 127.0.0.1:0 para receber o redirect OAuth."""
 
     def __init__(self, expected_state: str) -> None:
         self.expected_state = expected_state
@@ -167,8 +156,7 @@ class LoopbackCallbackServer:
         parent = self
 
         class CallbackHandler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                # Evita poluir o terminal/curses com logs HTTP.
+            def log_message(self, format: str, *args: Any) -> None:
                 return
 
             def _send_html(self, status_code: int, body: str) -> None:
@@ -180,8 +168,12 @@ class LoopbackCallbackServer:
                 self.end_headers()
                 self.wfile.write(encoded)
 
-            def do_GET(self) -> None:  # noqa: N802
+            # Executado quando o navegador volta do Google e faz um pedido GET para o endereço local. 
+            # Executado automaticamente pelo python
+            def do_GET(self) -> None: 
                 parsed = urllib.parse.urlsplit(self.path)
+                
+                # Verifica se o caminho é /callback, caso contrário retorna 404
                 if parsed.path != "/callback":
                     self.send_response(404)
                     self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -190,6 +182,8 @@ class LoopbackCallbackServer:
                     return
 
                 query = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+                
+                # Verifica se o Google retornou um erro, caso sim, exibe a página de erro
                 error = query.get("error", [""])[0]
                 if error:
                     desc = query.get("error_description", [""])[0]
@@ -202,18 +196,12 @@ class LoopbackCallbackServer:
 
                 state = query.get("state", [""])[0]
                 if not state or not secrets.compare_digest(state, parent.expected_state):
-                    self._send_html(
-                        400,
-                        render_error_page("Parâmetro state inválido (possível CSRF)."),
-                    )
+                    self._send_html(400, render_error_page("Parâmetro state inválido (possível CSRF)."))
                     return
 
                 code = query.get("code", [""])[0]
                 if not code:
-                    self._send_html(
-                        400,
-                        render_error_page("Código de autorização ausente na resposta."),
-                    )
+                    self._send_html(400, render_error_page("Código de autorização ausente na resposta."))
                     return
 
                 parent._code = code
@@ -264,7 +252,6 @@ class LoopbackCallbackServer:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
-
 def exchange_code_for_token(
     code: str,
     verifier: str,
@@ -276,6 +263,8 @@ def exchange_code_for_token(
     timeout: float = 30.0,
 ) -> str:
     """Troca o authorization code + code_verifier (PKCE) por um ID Token (JWT)."""
+    
+    # Faz a requisição POST para o endpoint de token do Google
     try:
         response = requests.post(
             token_endpoint,
@@ -295,6 +284,7 @@ def exchange_code_for_token(
             f"Falha de rede ao trocar código OAuth pelo ID Token: {exc}",
         ) from exc
 
+    # Tenta decodificar a resposta JSON do Google
     try:
         body = response.json()
     except ValueError as exc:
@@ -303,6 +293,7 @@ def exchange_code_for_token(
             f"Resposta inválida do endpoint de token (HTTP {response.status_code}).",
         ) from exc
 
+    # Em caso de erro
     if response.status_code != 200:
         err_code = str(body.get("error", "token_exchange_failed"))
         err_desc = str(body.get("error_description", ""))
@@ -312,15 +303,11 @@ def exchange_code_for_token(
     id_token = body.get("id_token")
     if not isinstance(id_token, str) or not id_token:
         raise LoginError("missing_id_token", "Resposta do provedor OIDC não contém id_token.")
+    
     return id_token
 
-
 def extract_unverified_claims(id_token: str, expected_nonce: str) -> dict[str, Any]:
-    """Lê claims localmente para conferência de nonce e exibição na UI.
-
-    A validação criptográfica da assinatura e dos claims é responsabilidade
-    exclusiva do servidor (protocol/jwt_validation.py).
-    """
+    """Lê claims localmente para conferência de nonce e exibição na UI."""
     try:
         payload = jwt.decode(
             id_token,
@@ -338,7 +325,6 @@ def extract_unverified_claims(id_token: str, expected_nonce: str) -> dict[str, A
         raise LoginError("nonce_mismatch", "Nonce do ID Token não confere com o enviado no login.")
     return payload
 
-
 def run_login(
     client_id: str,
     client_secret: str,
@@ -348,7 +334,9 @@ def run_login(
     token_endpoint: str = GOOGLE_TOKEN_ENDPOINT,
     auth_endpoint: str = GOOGLE_AUTH_ENDPOINT,
 ) -> dict[str, str]:
-    """Executa o fluxo completo Authorization Code + PKCE e retorna o objeto auth (spec 5.2)."""
+    """Executa o fluxo completo Authorization Code + PKCE e retorna o objeto auth"""
+    
+    # Valida se as credenciais do Google estão configuradas
     if not client_id or not client_secret:
         raise LoginError(
             "missing_credentials",
@@ -356,6 +344,8 @@ def run_login(
         )
 
     verifier, challenge, state, nonce = generate_pkce()
+    
+    # LoopbackCallbackServer é usado para receber o redirect do Google com o código de autorização.
     with LoopbackCallbackServer(expected_state=state) as callback_server:
         auth_url = build_auth_url(
             client_id=client_id,

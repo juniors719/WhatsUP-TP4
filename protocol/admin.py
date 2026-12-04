@@ -217,19 +217,27 @@ def parse_admin_frame(frame: bytes) -> AdminAnnouncement:
 
 def verify_admin_frame(
     frame: bytes,
-    pinned_cert_path: str,
+    server_certificate: bytes | str | x509.Certificate,
     expected_recipient_id: bytes,
     expected_salt_srv: bytes | None,
 ) -> AdminAnnouncement:
-    """Valida destinatário, salt, e-mail e assinatura usando o certificado pinado."""
+    """Valida destinatário, salt, e-mail e assinatura usando a identidade TLS."""
     announcement = parse_admin_frame(frame)
     if announcement.recipient_id != expected_recipient_id:
         raise ValueError("Destinatário do anúncio administrativo não confere")
     if expected_salt_srv is not None and announcement.salt_srv != expected_salt_srv:
         raise ValueError("Salt do anúncio administrativo não confere")
 
-    with open(pinned_cert_path, "rb") as certificate_file:
-        server_cert = x509.load_pem_x509_certificate(certificate_file.read())
+    if isinstance(server_certificate, x509.Certificate):
+        server_cert = server_certificate
+    elif isinstance(server_certificate, bytes):
+        try:
+            server_cert = x509.load_der_x509_certificate(server_certificate)
+        except ValueError:
+            server_cert = x509.load_pem_x509_certificate(server_certificate)
+    else:
+        with open(server_certificate, "rb") as certificate_file:
+            server_cert = x509.load_pem_x509_certificate(certificate_file.read())
     server_pub_key = server_cert.public_key()
 
     material = _signed_material(

@@ -21,11 +21,14 @@ ADMIN_HEADER_SIZE = struct.calcsize(ADMIN_HEADER_FORMAT)
 ADMIN_EMAIL_LENGTH_SIZE = 4
 ADMIN_MAX_EMAIL_BYTES = 320
 ADMIN_SIGNATURE_LENGTH_SIZE = 2
+# Certificados Let's Encrypt RSA usam com frequência chaves de 2048 bits.
+# O tamanho da assinatura real continua sendo lido do frame; este é só o piso.
+MIN_RSA_SIGNATURE_SIZE = 2048 // 8
 ADMIN_MIN_FRAME_SIZE = (
     ADMIN_HEADER_SIZE
     + ADMIN_EMAIL_LENGTH_SIZE
     + ADMIN_SIGNATURE_LENGTH_SIZE
-    + RSA_SIGNATURE_SIZE
+    + MIN_RSA_SIGNATURE_SIZE
 )
 ADMIN_MAX_FRAME_SIZE = MAX_FRAME_SIZE
 

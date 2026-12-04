@@ -6,6 +6,10 @@ import socket
 import ssl
 from pathlib import Path
 
+from cryptography import x509
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+
 
 def server_context(cert_dir: str | Path = "certs/tls") -> ssl.SSLContext:
     """Cria SSLContext do servidor exigindo TLS 1.3 e cadeia X.509 válida (Let's Encrypt)."""
@@ -26,14 +30,37 @@ def server_context(cert_dir: str | Path = "certs/tls") -> ssl.SSLContext:
     return ctx
 
 
-def client_context(cafile: str | Path | None = None) -> ssl.SSLContext:
-    """Cria SSLContext do cliente exigindo TLS 1.3, validação de AC e hostname.
+def load_server_identity(cert_dir: str | Path = "certs/tls") -> tuple[rsa.RSAPrivateKey, bytes]:
+    """Carrega a identidade RSA do certificado Let's Encrypt para assinaturas internas."""
+    base_dir = Path(cert_dir)
+    fullchain_path = base_dir / "fullchain.pem"
+    privkey_path = base_dir / "privkey.pem"
+    if not fullchain_path.is_file() or not privkey_path.is_file():
+        raise FileNotFoundError(
+            f"Certificado TLS não encontrado em '{base_dir}'. "
+            "São necessários fullchain.pem e privkey.pem do Let's Encrypt."
+        )
+    cert_bytes = fullchain_path.read_bytes()
+    certificate = x509.load_pem_x509_certificate(cert_bytes)
+    private_key = serialization.load_pem_private_key(privkey_path.read_bytes(), password=None)
+    public_key = certificate.public_key()
+    if not isinstance(private_key, rsa.RSAPrivateKey) or not isinstance(public_key, rsa.RSAPublicKey):
+        raise ValueError(
+            "O certificado Let's Encrypt precisa usar uma chave RSA para assinar "
+            "o handshake interno e os anúncios administrativos."
+        )
+    if private_key.public_key().public_numbers() != public_key.public_numbers():
+        raise ValueError("privkey.pem não corresponde ao certificado leaf de fullchain.pem")
+    return private_key, certificate.public_bytes(serialization.Encoding.PEM)
 
-    Em produção, ``cafile`` deve permanecer ``None`` para validar contra as ACs
-    confiáveis do sistema (incluindo ISRG Root X1 / Let's Encrypt). O parâmetro
-    ``cafile`` existe apenas para injeção de AC descartável em testes offline e
-    nunca desativa verificação de certificado ou hostname.
-    """
+
+def client_context(cafile: str | Path | None = None) -> ssl.SSLContext:
+    """cria as regras que o cliente usará:
+    1. Confia em autoridades certificadoras do sistema
+    2. Exige certificado válido (CERT_REQUIRED).
+    3. Confere se o nome do servidor corresponde ao certificado (check_hostname).
+    4. Define TLS 1.3 como versão mínima."""
+    
     ctx = ssl.create_default_context(
         purpose=ssl.Purpose.SERVER_AUTH,
         cafile=str(cafile) if cafile is not None else None,
@@ -42,7 +69,6 @@ def client_context(cafile: str | Path | None = None) -> ssl.SSLContext:
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx
-
 
 def format_tls_error(exc: BaseException, domain: str, port: int) -> str:
     """Converte erros comuns de TLS/rede em mensagens amigáveis em PT-BR."""

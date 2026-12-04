@@ -43,6 +43,7 @@ class Config:
     blocked_google_subs: tuple[str, ...]
     max_sessions_per_user: int
     cert_dir: str
+    # Compatibilidade com demonstrações offline antigas; o cliente não usa pinning.
     server_cert_path: str
 
 
@@ -64,7 +65,8 @@ def load_config(dotenv_path: str | Path | None = None, *, override: bool = False
     )
     cert_dir = os.getenv("CERT_DIR", "certs/tls").strip() or "certs/tls"
     server_cert_path = (
-        os.getenv("SERVER_CERT_PATH", "certs/server.crt").strip() or "certs/server.crt"
+        os.getenv("SERVER_CERT_PATH", f"{cert_dir}/fullchain.pem").strip()
+        or f"{cert_dir}/fullchain.pem"
     )
 
     return Config(

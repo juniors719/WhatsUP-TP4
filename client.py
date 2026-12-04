@@ -121,7 +121,7 @@ async def connect_tls(
     timeout: float = CLIENT_AUTH_TIMEOUT_SECONDS,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
     """Abre conexão TCP protegida por TLS 1.3 validando cadeia de AC e hostname."""
-    target_host = host or domain
+    target_host = host or domain 
     tls_ctx = client_context(cafile=cafile)
     try:
         return await asyncio.wait_for(
@@ -175,44 +175,48 @@ async def main(runtime_cfg: Config | None = None):
     """Orquestra login Google (PKCE), TLS 1.3, AUTH, registro TP3, handshake e chat."""
     global peers, history, last_admin_sequence_received, auth
 
+    # Carrega configuração do .env
     active_cfg = runtime_cfg if runtime_cfg is not None else load_config()
+    # Resetando o estado global do cliente
     async with client_lock:
         peers.clear()
         history.clear()
         auth.clear()
         last_admin_sequence_received = -1
 
-    # FASE OIDC (D10): login Google no navegador ANTES de abrir o socket TLS.
-    print("Abrindo navegador para login Google... (aguardando conclusão)")
+    # FASE 1: login Google (PKCE) -----------------
     try:
         login_result = await asyncio.to_thread(
-            run_login,
-            active_cfg.google_client_id,
-            active_cfg.google_client_secret,
-        )
+                run_login,
+                active_cfg.google_client_id,
+                active_cfg.google_client_secret,
+            )
     except LoginError as err:
         print(f"ERRO NO LOGIN GOOGLE: {err}")
         return
-
+    
     auth = {
         "id_token": login_result["id_token"],
         "email": login_result["email"],
-        "google_sub": login_result["google_sub"],
+        "google_sub": login_result["google_sub"], 
     }
     nonce = login_result["nonce"]
-    print(
-        f"Login Google concluído ({auth['email']}). "
-        f"Conectando via TLS 1.3 a {active_cfg.domain}:{active_cfg.port}..."
-    )
 
-    # FASE TLS 1.3: túnel cifrado com verificação de cadeia + hostname.
+    # FASE 2: estabelecer o túnel TLS 1.3 --------
     try:
         reader, writer = await connect_tls(active_cfg.domain, active_cfg.port)
     except ConnectionError as err:
         print(f"ERRO DE CONEXÃO TLS: {err}")
         return
+    tls_socket = writer.get_extra_info("ssl_object")
+    tls_server_certificate = (tls_socket.getpeercert(binary_form=True) if tls_socket is not None else None)
+    if not tls_server_certificate:
+        print("ERRO DE CONEXÃO TLS: certificado validado do servidor indisponível.")
+        writer.close()
+        await writer.wait_closed()
+        return
 
-    # FASE AUTH: enviar ID Token + nonce dentro do túnel TLS antes do registro TP3.
+    # FASE 3: enviar AUTH no túnel TLS e aguardar a validação OIDC do servidor.
     try:
         verified_email = await authenticate_with_server(
             reader, writer, auth["id_token"], nonce
@@ -225,24 +229,24 @@ async def main(runtime_cfg: Config | None = None):
         await writer.wait_closed()
         return
 
-    # FASE 1 (TP3): criar identidade efêmera de sessão e par X25519 dentro do túnel TLS.
+    # FASE 4: gerar o ID e o par X25519 e enviar o frame de registro.
     id_a = uuid.uuid4().bytes
-    client_id_str = str(uuid.UUID(bytes=id_a))
-    print(f"Sessão TP3 iniciada | client_id: {client_id_str}")
-
     sk_a, pk_a = generate_key_pair()
     pk_bytes = serialize_public_key(pk_a)
 
     registration_frame = id_a + pk_bytes
     await send_frame(writer, registration_frame)
 
-    # FASE 3 (TP3): autenticar assinatura RSA-PSS interna do servidor e receber peers iniciais.
     try:
+        # recebe a resposta de handshake enviada após o registro.
         handshake_response = await recv_frame(reader)
+
+        # FASE 6: valida o certificado e a assinatura RSA-PSS do handshake.
         verify_server_handshake_response(
-            handshake_response, active_cfg.server_cert_path, pk_bytes, id_a
+            handshake_response, tls_server_certificate, pk_bytes, id_a
         )
 
+        # FASE 7: recebe os anúncios dos peers enviados pelo servidor.
         num_peers_bytes = await recv_frame(reader)
         num_peers = int.from_bytes(num_peers_bytes, "big")
         print(f"Recebendo {num_peers} peer(s) inicial(is)...")
@@ -253,7 +257,7 @@ async def main(runtime_cfg: Config | None = None):
                 peer_frame,
                 id_a,
                 sk_a,
-                pinned_cert_path=active_cfg.server_cert_path,
+                server_certificate=tls_server_certificate,
             )
             if announcement.announcement_type == ADMIN_JOIN:
                 peer_label = announcement.email or str(uuid.UUID(bytes=announcement.announced_id))
@@ -266,7 +270,7 @@ async def main(runtime_cfg: Config | None = None):
         return
 
     receiver = asyncio.create_task(
-        receive_messages(reader, id_a, sk_a, pinned_cert_path=active_cfg.server_cert_path)
+        receive_messages(reader, id_a, sk_a, server_certificate=tls_server_certificate)
     )
     try:
         await terminal_chat(
@@ -290,19 +294,19 @@ async def main(runtime_cfg: Config | None = None):
         await writer.wait_closed()
 
 
-# FASE 4: validar anúncios administrativos v2 recebidos do servidor.
+# FASE 7: validar anúncios administrativos recebidos do servidor.
 async def apply_admin_frame(
     frame: bytes,
     client_id: bytes,
     sk_a: X25519PrivateKey,
-    pinned_cert_path: str = "certs/server.crt",
+    server_certificate: bytes | str,
 ):
     """Valida um anúncio do servidor (assinado com e-mail) e atualiza o estado dos peers."""
     global last_admin_sequence_received
 
     announcement = verify_admin_frame(
         frame,
-        pinned_cert_path,
+        server_certificate,
         client_id,
         None,
     )
@@ -331,7 +335,7 @@ async def apply_admin_frame(
     return announcement
 
 
-# FASE 5: derivar as chaves E2E quando um peer é anunciado (inalterado no E2E).
+# FASE 8: derivar as chaves E2E quando um peer é anunciado.
 async def add_peer(
     peer_id_str: str,
     peer_id_bytes: bytes,
@@ -371,7 +375,7 @@ async def add_peer(
         }
 
 
-# FASE 6: cifrar e enviar uma mensagem E2E (inalterado).
+# FASE 9: cifrar e enviar uma mensagem E2E.
 async def send_chat_message(
     writer: asyncio.StreamWriter,
     sender_id: bytes,
@@ -405,12 +409,12 @@ async def send_chat_message(
         })
 
 
-# FASE 7: receber anúncios e mensagens E2E enquanto o chat está ativo.
+# FASES 10: processar anúncios de peers e validar/decifrar mensagens recebidas.
 async def receive_messages(
     reader: asyncio.StreamReader,
     id_a: bytes,
     sk_a: X25519PrivateKey,
-    pinned_cert_path: str = "certs/server.crt",
+    server_certificate: bytes | str,
 ) -> None:
     """Recebe frames do servidor e atualiza peers e histórico de mensagens."""
     while True:
@@ -425,7 +429,7 @@ async def receive_messages(
 
         if payload.startswith(ADMIN_MAGIC):
             try:
-                await apply_admin_frame(payload, id_a, sk_a, pinned_cert_path=pinned_cert_path)
+                await apply_admin_frame(payload, id_a, sk_a, server_certificate)
             except (ValueError, InvalidSignature) as e:
                 async with client_lock:
                     history.setdefault("*", []).append(
