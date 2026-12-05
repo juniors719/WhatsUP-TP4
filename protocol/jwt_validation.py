@@ -68,15 +68,7 @@ def validate_id_token(
     leeway: int = JWT_LEEWAY_SECONDS,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """Valida criptograficamente o ID Token OIDC do Google e todos os claims exigidos.
-
-    Verifica:
-    - estrutura JWT (3 segmentos) e algoritmo RS256 exclusivo;
-    - assinatura digital com chave pública obtida via JWKS (pelo header ``kid``);
-    - ``exp``, ``iat`` (nem futuro nem mais antigo que ``max_token_age``), ``aud`` e ``iss``;
-    - ``nonce`` igual ao ``expected_nonce`` da sessão;
-    - ``email_verified is True`` antes de confiar no e-mail.
-    """
+  
     if not expected_audience:
         raise AuthError(
             AUTH_FAIL_BAD_AUDIENCE,
@@ -86,6 +78,7 @@ def validate_id_token(
         raise AuthError(AUTH_FAIL_INVALID_TOKEN, "Formato de JWT inválido")
 
     try:
+        # O header ainda não foi autenticado; aqui só rejeitamos algoritmos não permitidos.
         header = jwt.get_unverified_header(token)
     except jwt.DecodeError as exc:
         raise AuthError(AUTH_FAIL_INVALID_TOKEN, "Cabeçalho JWT malformado") from exc
@@ -95,6 +88,7 @@ def validate_id_token(
 
     jwks_client = jwks if jwks is not None else _default_jwks()
     try:
+        # O kid do header indica qual chave pública da JWKS deve verificar a assinatura.
         signing_key = jwks_client.get_signing_key_from_jwt(token)
     except (PyJWKClientConnectionError, OSError, TimeoutError) as exc:
         raise AuthError(AUTH_FAIL_JWKS_UNAVAILABLE, "Falha ao consultar JWKS do Google") from exc
@@ -104,6 +98,7 @@ def validate_id_token(
         raise AuthError(AUTH_FAIL_INVALID_TOKEN, "JWT malformado ao localizar chave") from exc
 
     try:
+        # A validação do issuer é manual logo abaixo para aceitar os dois formatos Google.
         claims = jwt.decode(
             token,
             signing_key.key,
@@ -130,9 +125,11 @@ def validate_id_token(
     except (jwt.MissingRequiredClaimError, jwt.DecodeError, jwt.InvalidTokenError) as exc:
         raise AuthError(AUTH_FAIL_INVALID_TOKEN, "ID Token inválido") from exc
 
+    # PyJWT não verifica iss nesta chamada; só aceitamos os emissores oficiais do Google.
     if claims.get("iss") not in GOOGLE_VALID_ISSUERS:
         raise AuthError(AUTH_FAIL_BAD_ISSUER, "Emissor (iss) não reconhecido")
 
+    # Além de exp, impõe um limite à idade do token com base em iat.
     iat = claims.get("iat")
     current_ts = time.time() if now is None else now
     if not isinstance(iat, (int, float)):

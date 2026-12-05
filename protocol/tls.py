@@ -1,5 +1,3 @@
-"""Contextos TLS 1.3 obrigatórios para servidor e cliente (TP4)."""
-
 from __future__ import annotations
 
 import socket
@@ -10,9 +8,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 
-
 def server_context(cert_dir: str | Path = "certs/tls") -> ssl.SSLContext:
-    """Cria SSLContext do servidor exigindo TLS 1.3 e cadeia X.509 válida (Let's Encrypt)."""
     base_dir = Path(cert_dir)
     fullchain_path = base_dir / "fullchain.pem"
     privkey_path = base_dir / "privkey.pem"
@@ -31,7 +27,6 @@ def server_context(cert_dir: str | Path = "certs/tls") -> ssl.SSLContext:
 
 
 def load_server_identity(cert_dir: str | Path = "certs/tls") -> tuple[rsa.RSAPrivateKey, bytes]:
-    """Carrega a identidade RSA do certificado Let's Encrypt para assinaturas internas."""
     base_dir = Path(cert_dir)
     fullchain_path = base_dir / "fullchain.pem"
     privkey_path = base_dir / "privkey.pem"
@@ -40,6 +35,7 @@ def load_server_identity(cert_dir: str | Path = "certs/tls") -> tuple[rsa.RSAPri
             f"Certificado TLS não encontrado em '{base_dir}'. "
             "São necessários fullchain.pem e privkey.pem do Let's Encrypt."
         )
+        
     cert_bytes = fullchain_path.read_bytes()
     certificate = x509.load_pem_x509_certificate(cert_bytes)
     private_key = serialization.load_pem_private_key(privkey_path.read_bytes(), password=None)

@@ -60,11 +60,6 @@ def count_user_sessions(google_sub: str) -> int:
         return 0
     return sum(1 for data in sessions.values() if data.get("google_sub") == google_sub)
 
-
-# ---------------------------------------------------------------------------------
-# FASE 3: receber AUTH, validar OIDC/JWKS e políticas e responder AUTH_OK/AUTH_FAIL.
-# ---------------------------------------------------------------------------------
-
 async def authenticate_connection(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -73,11 +68,7 @@ async def authenticate_connection(
     jwks: Any | None = None,
     auth_timeout: float = AUTH_TIMEOUT_SECONDS,
 ) -> tuple[str, str]:
-    """Executa a FASE 3 (AUTH/OIDC) logo após o handshake TLS 1.3.
 
-    Retorna ``(google_sub, email)`` em caso de sucesso. Em caso de falha, envia
-    ``AUTH_FAIL(reason)`` e levanta ``AuthError`` para que a conexão seja fechada.
-    """
     peername = writer.get_extra_info("peername")
 
     try:
@@ -96,7 +87,6 @@ async def authenticate_connection(
     google_sub = ""
     email = ""
     try:
-        # PyJWKClient realiza HTTP bloqueante: executar fora do event loop (D11).
         claims = await asyncio.to_thread(
             validate_id_token,
             raw_jwt,
@@ -138,10 +128,8 @@ async def handle_client(
     jwks: Any | None = None,
     auth_timeout: float = AUTH_TIMEOUT_SECONDS,
 ):
-    """Atende TLS: FASE 3 (AUTH), registro/handshake/anúncios e relay E2E."""
     active_cfg = runtime_cfg if runtime_cfg is not None else load_config()
     peername = writer.get_extra_info("peername")
-
     client_id_str = None
     client_id_bytes = None
     user_email = ""
@@ -156,7 +144,7 @@ async def handle_client(
             auth_timeout=auth_timeout,
         )
 
-        # FASES 4, 5 e 7: recebe registro, envia handshake e registra/anuncia peers.
+        # FASE 4: recebe registro, envia handshake e registra/anuncia peers.
         (client_id_str, client_id_bytes, _pk_c_bytes) = await registration(
             reader,
             writer,
@@ -327,7 +315,6 @@ def _next_admin_seq(session: SessionData) -> int:
 
 
 async def main():
-    """FASE 0: carrega as credenciais do servidor e inicia o listener TLS 1.3."""
     global SERVER_PRIV_KEY, SERVER_CERT_BYTES
 
     runtime_cfg = load_config()
@@ -336,7 +323,6 @@ async def main():
             "GOOGLE_CLIENT_ID não configurado. Defina no arquivo .env antes de iniciar o servidor."
         )
 
-    # A mesma identidade Let's Encrypt atende ao TLS e às assinaturas internas.
     SERVER_PRIV_KEY, SERVER_CERT_BYTES = load_server_identity(runtime_cfg.cert_dir)
     tls_ctx = server_context(runtime_cfg.cert_dir)
     srv = await asyncio.start_server(
@@ -347,12 +333,11 @@ async def main():
     )
     print(
         f"TLS 1.3 ativo em {runtime_cfg.bind}:{runtime_cfg.port} "
-        f"(domínio: {runtime_cfg.domain})"
+        f"domínio: {runtime_cfg.domain})"
     )
 
     async with srv:
         await srv.serve_forever()
-
 
 if __name__ == "__main__":
     asyncio.run(main())

@@ -101,7 +101,7 @@ peers: dict[str, PeerData] = {}
 # Histórico de mensagens por peer.
 history: dict[str, list[MessageEntry]] = {}
 
-# Identidade OIDC em memória (spec 5.2) — nunca persistida nem impressa em logs.
+# Identidade OIDC em memória
 auth: dict[str, str] = {}
 
 # Última sequência administrativa aceita na conexão atual com o servidor.
@@ -109,70 +109,10 @@ last_admin_sequence_received = -1
 
 client_lock = asyncio.Lock()
 
-
 # --------------------------------------------------------------------------------------------
 
-async def connect_tls(
-    domain: str,
-    port: int,
-    *,
-    host: str | None = None,
-    cafile: str | None = None,
-    timeout: float = CLIENT_AUTH_TIMEOUT_SECONDS,
-) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
-    """Abre conexão TCP protegida por TLS 1.3 validando cadeia de AC e hostname."""
-    target_host = host or domain 
-    tls_ctx = client_context(cafile=cafile)
-    try:
-        return await asyncio.wait_for(
-            asyncio.open_connection(
-                target_host,
-                port,
-                ssl=tls_ctx,
-                server_hostname=domain,
-            ),
-            timeout=timeout,
-        )
-    except (
-        ssl.SSLCertVerificationError,
-        ssl.SSLError,
-        ConnectionRefusedError,
-        socket.gaierror,
-        TimeoutError,
-        OSError,
-    ) as exc:
-        raise ConnectionError(format_tls_error(exc, domain, port)) from exc
-
-
-async def authenticate_with_server(
-    reader: asyncio.StreamReader,
-    writer: asyncio.StreamWriter,
-    id_token: str,
-    nonce: str,
-    *,
-    timeout: float = CLIENT_AUTH_TIMEOUT_SECONDS,
-) -> str:
-    """Envia o frame AUTH no túnel TLS 1.3 e aguarda AUTH_OK ou AUTH_FAIL."""
-    await send_auth_frame(writer, encode_auth(id_token, nonce))
-    try:
-        raw_reply = await asyncio.wait_for(recv_auth_frame(reader), timeout=timeout)
-    except asyncio.TimeoutError as exc:
-        raise TimeoutError(
-            "Tempo esgotado aguardando confirmação de autenticação do servidor (30 s)."
-        ) from exc
-    except asyncio.IncompleteReadError as exc:
-        raise ConnectionError(
-            "Servidor encerrou a conexão antes de confirmar a autenticação."
-        ) from exc
-
-    ok, value = decode_auth_result(raw_reply)
-    if not ok:
-        raise ServerAuthRejectedError(value)
-    return value
-
-
 async def main(runtime_cfg: Config | None = None):
-    """Orquestra login Google (PKCE), TLS 1.3, AUTH, registro TP3, handshake e chat."""
+    """Orquestra login Google (com PKCE), TLS 1.3, AUTH, registro TP3, handshake e chat."""
     global peers, history, last_admin_sequence_received, auth
 
     # Carrega configuração do .env
@@ -184,12 +124,12 @@ async def main(runtime_cfg: Config | None = None):
         auth.clear()
         last_admin_sequence_received = -1
 
-    # FASE 1: login Google (PKCE) -----------------
+    # FASE 1: login Google (com PKCE) -----------------
     try:
         login_result = await asyncio.to_thread(
                 run_login,
-                active_cfg.google_client_id,
-                active_cfg.google_client_secret,
+                active_cfg.google_client_id, # id da aplicação registrada no Google
+                active_cfg.google_client_secret,  # secret da aplicação registrada no Google
             )
     except LoginError as err:
         print(f"ERRO NO LOGIN GOOGLE: {err}")
@@ -293,6 +233,63 @@ async def main(runtime_cfg: Config | None = None):
         writer.close()
         await writer.wait_closed()
 
+
+async def connect_tls(
+    domain: str,
+    port: int,
+    *,
+    host: str | None = None,
+    cafile: str | None = None,
+    timeout: float = CLIENT_AUTH_TIMEOUT_SECONDS,
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Abre conexão TCP protegida por TLS 1.3 validando cadeia de AC e hostname."""
+    target_host = host or domain 
+    tls_ctx = client_context(cafile=cafile)
+    try:
+        return await asyncio.wait_for(
+            asyncio.open_connection(
+                target_host,
+                port,
+                ssl=tls_ctx,
+                server_hostname=domain,
+            ),
+            timeout=timeout,
+        )
+    except (
+        ssl.SSLCertVerificationError,
+        ssl.SSLError,
+        ConnectionRefusedError,
+        socket.gaierror,
+        TimeoutError,
+        OSError,
+    ) as exc:
+        raise ConnectionError(format_tls_error(exc, domain, port)) from exc
+
+
+async def authenticate_with_server(
+    reader: asyncio.StreamReader,
+    writer: asyncio.StreamWriter,
+    id_token: str,
+    nonce: str,
+    *,
+    timeout: float = CLIENT_AUTH_TIMEOUT_SECONDS,
+) -> str:
+    await send_auth_frame(writer, encode_auth(id_token, nonce))
+    try:
+        raw_reply = await asyncio.wait_for(recv_auth_frame(reader), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            "Tempo esgotado aguardando confirmação de autenticação do servidor (30 s)."
+        ) from exc
+    except asyncio.IncompleteReadError as exc:
+        raise ConnectionError(
+            "Servidor encerrou a conexão antes de confirmar a autenticação."
+        ) from exc
+
+    ok, value = decode_auth_result(raw_reply)
+    if not ok:
+        raise ServerAuthRejectedError(value)
+    return value
 
 # FASE 7: validar anúncios administrativos recebidos do servidor.
 async def apply_admin_frame(

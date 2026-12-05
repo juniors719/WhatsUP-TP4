@@ -20,112 +20,6 @@ O Trabalho Prático 4 estende o TP3 com duas camadas novas de segurança, **sem 
 5. **Autenticidade do servidor:** o cliente valida a cadeia de ACs e o hostname durante o TLS 1.3 e ainda confere, dentro do túnel, que o handshake interno veio da mesma identidade certificada.
 6. **Proteção contra replay:** contadores de sequência por direção rejeitam mensagens repetidas ou "futuras"; os anúncios administrativos têm sequência própria com a mesma defesa.
 
-## Navegação
-
-- [Visão geral e garantias](#visao-geral)
-- [Execução](#execucao)
-- [Como acompanhar as fases no código](#como-acompanhar-as-fases-no-codigo)
-- [Diagrama de sequência](#diagrama-de-sequencia)
-- [FASE 0: Credenciais do servidor](#fase-0-credenciais-do-servidor)
-- [FASE 1: Login Google (Cliente)](#fase-1-login-google-cliente)
-- [FASE 2: Túnel TLS 1.3](#fase-2-tunel-tls-13)
-- [FASE 3: Frame AUTH e validação OIDC (Servidor)](#fase-3-frame-auth-e-validacao-oidc-servidor)
-- [FASE 4: Registro (Cliente)](#fase-4-registro-cliente)
-- [FASE 5: Handshake (Servidor)](#fase-5-handshake-servidor)
-- [FASE 6: Validação do handshake (Cliente)](#fase-6-validacao-do-handshake-cliente)
-- [FASE 7: Registro na sessão e anúncio dos peers v2 (Servidor)](#fase-7-registro-na-sessao-e-anuncio-dos-peers-v2-servidor)
-- [FASE 8: Derivação das chaves E2E](#fase-8-derivacao-das-chaves-e2e)
-- [FASE 9: Cifragem E2E com AES-128-GCM](#fase-9-cifragem-e2e-com-aes-128-gcm)
-- [FASE 10: Recepção, anti-replay e decifragem (Cliente B)](#fase-10-recepcao-anti-replay-e-decifragem-cliente-b)
-
----
-
-## Execução
-
-### 1. Dependências
-
-```bash
-python3 -m venv venv
-source venv/bin/activate
-python3 -m pip install -r requirements.txt
-```
-
-No Windows (PowerShell):
-
-```powershell
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
-```
-
-### 2. Credenciais Google (OAuth 2.0 / OIDC)
-
-1. Acesse o [Google Cloud Console](https://console.cloud.google.com/) e crie um projeto (ex.: `whatsup-tp4`).
-2. Em **APIs e Serviços → Tela de consentimento OAuth**, configure o tipo **Externo** e cadastre os **usuários de teste** (todos os e-mails que farão login na demonstração).
-3. Em **Credenciais → Criar credenciais → ID do cliente OAuth**, escolha o tipo **Aplicativo para desktop**.
-4. Copie o `Client ID` e o `Client Secret` para o arquivo `.env` (nunca commitado no git).
-
-> O `client_id` do Google/OIDC é o identificador da **aplicação** registrada no Google. Já o `client_id` do protocolo de mensageria é o UUIDv4 gerado internamente para identificar a sessão do cliente (herdado do TP3). São coisas diferentes.
-
-### 3. Domínio público e certificado Let's Encrypt
-
-1. Crie um subdomínio gratuito no [DuckDNS](https://www.duckdns.org) (ex.: `meuwhatsup.duckdns.org`) apontando para o IP público do servidor e encaminhe a porta **8443**.
-2. Emita o certificado com o Certbot:
-   - **Rota A (HTTP-01, porta 80 temporária):**
-     ```bash
-     sudo certbot certonly --standalone -d meuwhatsup.duckdns.org --agree-tos -m SEU_EMAIL -n
-     ```
-   - **Rota B (DNS-01 com DuckDNS, dispensa porta 80):**
-     ```bash
-     pip install certbot-dns-duckdns
-     echo "dns_duckdns_token = SEU_TOKEN" > ~/duckdns.ini && chmod 600 ~/duckdns.ini
-     sudo certbot certonly --dns-duckdns -d meuwhatsup.duckdns.org --dns-duckdns-credentials ~/duckdns.ini
-     ```
-3. Copie `fullchain.pem` e `privkey.pem` para `certs/tls/` (diretório protegido pelo `.gitignore`):
-
-```bash
-mkdir -p certs/tls
-sudo cp /etc/letsencrypt/live/meuwhatsup.duckdns.org/fullchain.pem certs/tls/
-sudo cp /etc/letsencrypt/live/meuwhatsup.duckdns.org/privkey.pem certs/tls/
-```
-
-### 4. Arquivo `.env`
-
-Copie `.env.example` para `.env` e preencha os valores reais. Principais variáveis:
-
-| Variável | Para quê |
-|---|---|
-| `WHTS_DOMAIN` | Domínio público do certificado (usado como `server_hostname` na validação TLS) |
-| `WHTS_TLS_PORT` | Porta TLS 1.3 (padrão `8443`) |
-| `WHTS_BIND` | Endereço de escuta do servidor (padrão `0.0.0.0`) |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Credenciais OAuth Desktop do Google |
-| `ALLOWED_EMAIL_DOMAINS` | Domínios de e-mail permitidos, separados por vírgula (vazio libera qualquer domínio verificado) |
-| `BLOCKED_GOOGLE_SUBS` | Lista de `sub` Google bloqueados |
-| `MAX_SESSIONS_PER_USER` | Máximo de conexões simultâneas por usuário (padrão `2`) |
-| `CERT_DIR` | Diretório do certificado TLS (padrão `certs/tls`) |
-
-### 5. Servidor, clientes e testes
-
-```bash
-python3 server.py
-```
-
-```bash
-python3 client.py   # um terminal por cliente;
-```
-
-```bash
-python3 -m unittest discover -s tests -v
-```
-
-Para conferir o TLS 1.3 e a ocultação de metadados:
-
-```bash
-openssl s_client -connect meuwhatsup.duckdns.org:8443 -servername meuwhatsup.duckdns.org -brief < /dev/null
-```
-
-No Wireshark/`tshark`, todo o tráfego pós-handshake aparece como `TLSv1.3 Application Data` opaco — sem `client_id`, `pk_C`, `id_token` ou e-mail em claro.
-
 ---
 
 ## Como acompanhar as fases no código
@@ -134,10 +28,10 @@ As fases do protocolo estão implementadas em mais de um arquivo. Use este mapa.
 
 | Fase | Caminho no código |
 |---|---|
-| 0 - Credenciais e TLS 1.3 do servidor | `server.main()` chama `load_server_identity()` e `server_context()` em `protocol/tls.py`; configurações via `load_config()` em `config.py` (`.env`). |
-| 1 - Login Google (PKCE) | `client.main()` chama `run_login()` em `protocol/auth.py` (`generate_pkce()`, `LoopbackCallbackServer`, `exchange_code_for_token()`). |
-| 2 - Túnel TLS 1.3 | `client.connect_tls()` usa `client_context()` em `protocol/tls.py` (cadeia de AC + hostname, `minimum_version = TLSv1_3`). |
-| 3 - Frame AUTH e validação OIDC | `client.authenticate_with_server()` monta o frame com `protocol/auth_frames.py`; `server.authenticate_connection()` valida com `validate_id_token()` e `authorize_user()` em `protocol/jwt_validation.py`. |
+| 0 - Credenciais e TLS 1.3 do servidor | `server.main()` chama `load_server_identity()` e `server_context()`|
+| 1 - Login Google (PKCE) | `client.main()` chama `run_login()`, `LoopbackCallbackServer`, `exchange_code_for_token()`. |
+| 2 - Túnel TLS 1.3 | `client.connect_tls()` usa `client_context()`. |
+| 3 - Frame AUTH e validação OIDC | `client.authenticate_with_server()` monta o frame com `auth_frames.py`; `server.authenticate_connection()` valida com `validate_id_token()` e `authorize_user()`  |
 | 4 - Registro do cliente | `client.main()` gera o ID e o par X25519, monta o registro e chama `send_frame()` em `protocol/framing.py`. |
 | 5 - Handshake do servidor | `server.registration()` usa `create_server_handshake_response()` em `protocol/handshake.py`. |
 | 6 - Validação do handshake | `client.main()` verifica a resposta com `verify_server_handshake_response()` em `protocol/handshake.py` (fingerprint TLS + RSA-PSS). |
@@ -153,9 +47,7 @@ roteamento das mensagens continua por UUID).
 
 ## Diagrama de sequência
 
-![Diagrama de sequência do protocolo WhatsUp](/public/DiagramaDeSequencia-WhatsUP.svg)
-
-O script Mermaid atualizado está em `public/DiagramaDeSequencia-WhatsUP.mmd`.
+![](/public/DiagramaDeSequencia-WhatsUP.svg)
 
 ---
 
@@ -170,8 +62,7 @@ O WhatsUp usa criptografia assimétrica e simétrica — agora em três camadas:
 
 ![](/public/Criptografias.png)
 
-**O que mudou em relação ao TP3:** o certificado do servidor não é mais autoassinado e gerado a cada inicialização.
-Agora é um certificado X.509 emitido pelo **Let's Encrypt** (uma AC pública), fixo no disco:
+Agora um certificado X.509 emitido pelo Let's Encrypt (uma AC pública), fixo no disco:
 
 | Arquivo | O que é |
 |---|---|
@@ -192,15 +83,6 @@ O cliente executa `run_login()` e autentica o usuário com o Google:
 7. **Troca o código no endpoint `/token`:** `POST` com `code`, `code_verifier`, `client_id`, `client_secret` e `redirect_uri` → recebe o **ID Token (JWT)**.
 
    - O `id_token` vive apenas em memória, nunca é impresso em logs nem salvo em disco.
-
-### Conceito: OAuth 2.0 e OIDC
-
-OAuth 2.0 é o framework de autorização: ele permite que a aplicação obtenha um código de autorização sem ver a senha do usuário. OpenID Connect (OIDC) é a camada de **identidade** construída sobre o OAuth 2.0: o provedor (Google) emite um ID Token que declara quem o usuário é. 
-
-### Conceito: o ID Token é um JWT
-
-Um JWT tem três segmentos codificados em Base64URL separados por ponto: `header.payload.signature`. O payload
-contém os **claims**, afirmações sobre o usuário e o token:
 
 
 ### Conceito: por que PKCE, state e nonce

@@ -1,13 +1,9 @@
-"""Configuração centralizada do WhatsUp TP4 carregada via variáveis de ambiente/.env."""
-
 from __future__ import annotations
-
 import os
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
-
 
 def _parse_csv(value: str, *, lowercase: bool = False) -> tuple[str, ...]:
     items: list[str] = []
@@ -17,7 +13,6 @@ def _parse_csv(value: str, *, lowercase: bool = False) -> tuple[str, ...]:
             continue
         items.append(cleaned.lower() if lowercase else cleaned)
     return tuple(items)
-
 
 def _parse_positive_int(raw: str, name: str, default: int) -> int:
     text = raw.strip()
@@ -31,7 +26,6 @@ def _parse_positive_int(raw: str, name: str, default: int) -> int:
         raise ValueError(f"{name} deve ser maior que zero, recebido: {parsed}")
     return parsed
 
-
 @dataclass(frozen=True)
 class Config:
     domain: str
@@ -43,12 +37,10 @@ class Config:
     blocked_google_subs: tuple[str, ...]
     max_sessions_per_user: int
     cert_dir: str
-    # Compatibilidade com demonstrações offline antigas; o cliente não usa pinning.
     server_cert_path: str
 
-
 def load_config(dotenv_path: str | Path | None = None, *, override: bool = False) -> Config:
-    """Carrega variáveis do .env (se existir) e retorna um objeto Config imutável."""
+    """Carrega variáveis do .env e retorna um objeto Config imutável."""
     load_dotenv(dotenv_path=dotenv_path, override=override)
 
     domain = os.getenv("WHTS_DOMAIN", "localhost").strip() or "localhost"
