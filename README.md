@@ -1,4 +1,4 @@
-# WhatsUp - Sistema de Mensageria Multi-Cliente (TLS 1.3 + OAuth 2.0/OIDC + E2E)
+# WhatsUp
 
 ## Visão geral
 
@@ -6,19 +6,10 @@ O WhatsUp é uma aplicação de mensageria com criptografia ponta a ponta (E2E).
 enquanto o servidor atua como relay: ele gerencia conexões e encaminha frames, mas não
 decifra o conteúdo das mensagens.
 
-O Trabalho Prático 4 estende o TP3 com duas camadas novas de segurança, **sem alterar o modelo E2E**:
+O Trabalho Prático 4 estende o TP3 com duas camadas novas de segurança:
 
-1. **Canal de transporte protegido por TLS 1.3:** certificado X.509 emitido pelo **Let's Encrypt**, com verificação de cadeia de ACs e hostname no cliente. Todo o protocolo do TP3 passa a rodar dentro do túnel.
-2. **Autenticação real de usuários via OAuth 2.0 / OpenID Connect (Google):** Authorization Code + PKCE (S256) e validação completa do ID Token (JWT) pelo servidor, com políticas de autorização.
-
-### Garantias
-
-1. **Segurança do transporte:** TLS 1.3 obrigatório cifra o canal cliente↔servidor; metadados que antes trafegavam em claro (`id_token`, `client_id`, `pk_C`, e-mail, framing TCP) agora ficam ocultos contra sniffing e MITM.
-2. **Identidade real e controle de acesso:** somente contas Google autenticadas, com e-mail verificado (`email_verified = true`) e aprovadas pelas políticas do servidor (domínio permitido, blocklist por `sub`, limite de sessões) podem conectar.
-3. **Confidencialidade E2E:** AES-128-GCM cifra o conteúdo das mensagens e somente o alvo pode decifrar — o servidor continua sem ter a chave.
-4. **Integridade:** a tag de autenticação do AES-GCM detecta adulterações nas mensagens; o handshake interno e os anúncios de peers são assinados com RSA-PSS.
-5. **Autenticidade do servidor:** o cliente valida a cadeia de ACs e o hostname durante o TLS 1.3 e ainda confere, dentro do túnel, que o handshake interno veio da mesma identidade certificada.
-6. **Proteção contra replay:** contadores de sequência por direção rejeitam mensagens repetidas ou "futuras"; os anúncios administrativos têm sequência própria com a mesma defesa.
+1. **Canal de transporte protegido por TLS 1.3:** certificado X.509 emitido pelo **Let's Encrypt**, com verificação de cadeia de ACs. 
+2. **Autenticação real de usuários via OAuth 2.0 / OpenID Connect:** Authorization Code + PKCE e validação do ID Token (JWT) pelo servidor.
 
 ---
 
@@ -40,10 +31,6 @@ As fases do protocolo estão implementadas em mais de um arquivo. Use este mapa.
 | 9 - Envio de mensagem | `client.send_chat_message()` chama `encrypt_e2e_message()` e depois `send_frame()`. |
 | 10 - Recepção de mensagem | `client.receive_messages()` chama `validate_and_decrypt_frame()` em `protocol/crypto.py`. |
 
-`client_terminal.py` contém a interface curses e o tratamento das teclas. Ela recebe estado e a função de envio do
-`client.py`; a apresentação fica separada da lógica de protocolo, autenticação e criptografia. No TP4 o cabeçalho
-exibe o e-mail autenticado e o indicador `TLS 1.3 + E2E`, e a lista de peers mostra o e-mail do usuário (o
-roteamento das mensagens continua por UUID).
 
 ## Diagrama de sequência
 
@@ -53,14 +40,10 @@ roteamento das mensagens continua por UUID).
 
 ## FASE 0: Credenciais do servidor
 
-O WhatsUp usa criptografia assimétrica e simétrica — agora em três camadas:
+O WhatsUp usa dois tipos de criptografia:
 
-- **Assimétrica:** RSA assina o handshake interno e os anúncios administrativos; X25519 deriva as chaves E2E entre
-  peers (FASE 8); o TLS 1.3 usa troca de chaves efêmera para proteger o transporte.
-- **Simétrica:** AES-128-GCM cifra o conteúdo das mensagens (E2E); a suite `TLS_AES_128_GCM_SHA256` cifra o túnel
-  de transporte.
-
-![](/public/Criptografias.png)
+- **Assimétrica**: usa um par de chaves pública e privada. Nesta fase, o servidor usa RSA. X25519 também usa chaves assimétricas, mas para os peers derivarem um segredo compartilhado.
+- **Simétrica**:  AES-128-GCM cifra o conteúdo das mensagens (E2E); a suite `TLS_AES_128_GCM_SHA256` cifra o túnel.
 
 Agora um certificado X.509 emitido pelo Let's Encrypt (uma AC pública), fixo no disco:
 
@@ -70,39 +53,31 @@ Agora um certificado X.509 emitido pelo Let's Encrypt (uma AC pública), fixo no
 | `certs/tls/privkey.pem` | Chave privada RSA correspondente. |
 
 
-## FASE 1: Login Google (Cliente)
+## FASE 1: Login Google
 
-O cliente executa `run_login()` e autentica o usuário com o Google:
+O cliente executa `run_login()`:
 
-1. **Gera o material do PKCE:** `code_verifier` aleatório e secreto; `code_challenge = BASE64URL(SHA256(code_verifier))` sem padding.
-2. **Gera `state` e `nonce`:** o `state` protege contra CSRF; o `nonce` (43 caracteres ASCII) será embutido no ID Token.
-3. **Sobe um servidor HTTP loopback efêmero** em `127.0.0.1:<porta aleatória>/callback` para receber o redirect.
-4. **Abre o navegador** na URL de autorização do Google com `scope=openid email profile`, `response_type=code`, `code_challenge`, `code_challenge_method=S256`, `state` e `nonce`.
-5. O usuário autentica no Google e o navegador é redirecionado ao loopback com `code` e `state`.
-6. **Valida o `state`** (comparação em tempo constante) e responde ao navegador com uma página HTML de sucesso ou erro.
-7. **Troca o código no endpoint `/token`:** `POST` com `code`, `code_verifier`, `client_id`, `client_secret` e `redirect_uri` → recebe o **ID Token (JWT)**.
-
-   - O `id_token` vive apenas em memória, nunca é impresso em logs nem salvo em disco.
+1. **Gera o material do PKCE:** code_verifier, code_challenge = BASE64URL(SHA256(code_verifier)).
+2. **Sobe um servidor HTTP loopback** em `127.0.0.1:<porta>/callback` para receber o redirect.
+3. **Abre o navegador** na URL de autorização do Google
+4. O usuário autentica no Google e o navegador é redirecionado ao loopback com `code` e `state`.
+5. Valida o state e responde ao navegador com uma página HTML de sucesso ou erro.
+6. **Troca o código no endpoint `/token`:** `POST` com `code`, `code_verifier` e recebe o **ID Token (JWT)**.
 
 
 ### Conceito: por que PKCE, state e nonce
 
 - **PKCE** (Proof Key for Code Exchange): É um prova criptográfica de que quem troca o código de autorização é o mesmo app que iniciou o login. Extensão do fluxo Authorization Code.
 
-   No fluxo Authorization Code clássico:
-   1. App abre o navegador → Google autentica → Google devolve um código de autorização 
-   2. O app troca esse código pelo ID Token
-   Se algum outro processo/app malicioso interceptar esse código ele pode trocar o código pelos tokens se passando por você.
-
-   **Com PKCE:** O cliente cria um par de valores, antes de abrir o login:
+   Com PKCE o cliente cria um par de valores, antes de abrir o login:
    1. **code_verifier**: string aleatória gerada e guardada só no cliente
    2. **code_challenge** = BASE64URL(SHA256(code_verifier))
 
    ```
-   1. Cliente → Google: login com code_challenge
-   3. Usuário loga, Google guarda code_challenge, devolve o code
-   4. Cliente → Google: troca código por token, enviando código + code_verifier
-   5. Google recalcula SHA256(code_verifier) e compara com o code_challenge
+   1. Login com code_challenge
+   2. Usuário loga, Google guarda code_challenge, devolve o code
+   3. Troca código por token, enviando código + code_verifier
+   4. Google recalcula SHA256(code_verifier) e compara com o code_challenge
    ```
 
 - **`state`:** garante que o redirect recebido responde a uma solicitação **desta** execução.
@@ -112,31 +87,21 @@ O cliente executa `run_login()` e autentica o usuário com o Google:
 
 Com o ID Token em mãos, o cliente abre a conexão com `connect_tls()`:
 
-1. **Cria o contexto TLS:** `ssl.create_default_context()` com `minimum_version = TLSv1_3`, `check_hostname = True` e `verify_mode = CERT_REQUIRED`.
+1. **Cria o contexto TLS:** com `minimum_version = TLSv1_3`, `check_hostname = True` e `verify_mode = CERT_REQUIRED`.
 2. **Apresenta o hostname:** `server_hostname = WHTS_DOMAIN` 
 3. **Valida a cadeia de confiança:** o certificado do servidor deve ser rastreável até uma AC confiável do sistema operacional, no caso **ISRG Root X1**.
-4. **Guarda o certificado validado** da conexão (`getpeercert(binary_form=True)`): ele será reusado na FASE 6 para vincular o handshake interno à identidade TLS.
 
-A partir daqui, todo byte do protocolo — frame AUTH, registro, handshake, anúncios e mensagens E2E — trafega
-como `TLSv1.3`
+A partir daqui, todo byte do protocolo trafega como `TLSv1.3`
 
 ### Conceito: cadeia de confiança
 
 O certificado do servidor é assinado por uma AC intermediária do Let's Encrypt, que por sua vez é assinada pela raiz **ISRG Root X1** — já confiável no sistema operacional. O cliente sobe a cadeia até a raiz,
-confere validade temporal e **verifica que o certificado foi emitido para o hostname conectado**.
-pinado localmente é necessário.
+confere validade temporal e verifica que o certificado foi emitido para o hostname conectado.
 
-### Conceito: TLS protege o transporte, não o conteúdo E2E
-
-O túnel termina **no servidor**. Ele vê em claro os frames do protocolo (registro, anúncios, frames E2E
-cifrados), mas não tem as chaves derivadas entre os peers — por isso ainda não consegue ler as mensagens. O TLS
-resolve o problema que o TP3 deixava aberto: metadados como `client_id`, `pk_C` e o framing estavam expostos na
-rede;
 
 ## FASE 3: Frame AUTH e validação OIDC (Servidor)
 
-Dentro do túnel, o cliente envia o frame AUTH e só avança se o servidor aprovar. O estado inicial de toda
-conexão no servidor é `AWAIT_AUTH` — um registro TP3 enviado **antes** do AUTH é rejeitado como `malformed`.
+Dentro do túnel, o cliente envia o frame AUTH e só avança se o servidor aprovar. 
 
 O wire format segue o padrão de frames do projeto (prefixo de 4 bytes big-endian com o tamanho do payload):
 
@@ -146,39 +111,26 @@ AUTH_OK   (S → C): Pre(4B) || 0x01 || email_len(4B) || email (UTF-8)
 AUTH_FAIL (S → C): Pre(4B) || 0x00 || reason_len(4B) || reason (UTF-8)
 ```
 
-O payload de AUTH tem limite de `MAX_AUTH_PAYLOAD = 8192` bytes; o servidor espera o frame por no máximo
-`AUTH_TIMEOUT_SECONDS = 180` e o cliente aguarda a resposta por `CLIENT_AUTH_TIMEOUT_SECONDS = 30`.
-
 Ao receber o AUTH, o servidor executa `authenticate_connection()`:
 
-1. **Valida o ID Token** com `validate_id_token()` (`protocol/jwt_validation.py`), rodando em `asyncio.to_thread` porque a consulta às JWKS é bloqueante:
+1. **Valida o ID Token** com `validate_id_token()`:
    - **Estrutura:** três segmentos, e o algoritmo do header precisa ser **RS256** (qualquer outro é rejeitado);
    - **Assinatura:** verificada com a chave pública do Google obtida das **JWKS**, selecionada pela `kid` do header;
-   - **`exp`:** expirado → rejeitado (leeway de 60 s);
-   - **`iat`:** não pode estar no futuro nem ser mais antigo que `MAX_TOKEN_AGE_SECONDS = 3600` (1 h);
-   - **`aud`:** precisa ser exatamente o `GOOGLE_CLIENT_ID` desta aplicação;
-   - **`iss`:** precisa ser `accounts.google.com` ou `https://accounts.google.com`;
-   - **`nonce`:** precisa conferir com o recebido no frame AUTH desta sessão;
-   - **`email_verified`:** precisa ser `True` antes de confiar no e-mail; `sub` e `email` precisam estar presentes.
-2. **Aplica as políticas** com `authorize_user()`, contando as sessões ativas sob `sessions_lock`:
-   - `ALLOWED_EMAIL_DOMAINS` — só aceita domínios autorizados (se a lista não estiver vazia);
+   -
+2. **Aplica as políticas** com `authorize_user()`:
+   - `ALLOWED_EMAIL_DOMAINS` — só aceita domínios autorizados;
    - `BLOCKED_GOOGLE_SUBS` — bloqueia usuários específicos pelo `sub`;
    - `MAX_SESSIONS_PER_USER` — limita conexões simultâneas do mesmo usuário Google.
-3. **Associa a identidade à sessão:** `(google_sub, email)` será gravado junto do `client_id` na tabela `sessions` (FASE 7).
-4. **Responde:** `AUTH_OK` com o e-mail verificado, ou `AUTH_FAIL` com um motivo padronizado seguido do
-   fechamento da conexão.
+3. **Associa a identidade à sessão:** `(google_sub, email)` será gravado junto do `client_id` na tabela `sessions` 
+4. **Responde:** `AUTH_OK` com o e-mail verificado.
 
 ### Conceito: JWKS
 
 **JWKS (JSON Web Key Set)** é o conjunto de chaves públicas que o provedor OIDC publica para que qualquer pessoa
-possa verificar as assinaturas dos seus tokens, sem segredo compartilhado. O Google publica o dele em
-`https://www.googleapis.com/oauth2/v3/certs`; o header do JWT diz, na claim `kid`, qual chave foi usada. O
-servidor usa o `PyJWKClient` com cache (renovado a cada 24 h) para buscar a chave correta.
+possa verificar as assinaturas dos seus tokens.
 
 ### Conceito: o motivo padronizado de cada rejeição
 
-O `AUTH_FAIL` não diz apenas "negado": o código do motivo é um dos valores fixados em
-`protocol/constants.py` e traduzido em mensagens amigáveis pelo cliente:
 
 | Motivo (`reason`) | Significado |
 |---|---|
@@ -203,9 +155,6 @@ Autenticado e dentro do túnel TLS, o cliente executa a mesma rotina de identida
 2. **Gera par de chaves X25519:** `sk_a` (privada) e `pk_a` (pública). São efêmeras: nascem e morrem com esta execução do cliente.
 3. **Envia o frame de registro:** `client_id(16B) || pk_a(32B)`, sob o prefixo padrão de 4 bytes.
    A conexão já é o túnel TLS estabelecido na FASE 2.
-
-**FRAME**: O TCP é um fluxo de bytes sem fronteiras de mensagem. Por isso todo frame começa com `Pre`, um prefixo
-de **4 bytes big-endian** declarando o tamanho do payload.
 
 ## FASE 5: Handshake (Servidor)
 
@@ -322,9 +271,6 @@ Ambos chegam ao mesmo ponto:
 sk_A · (sk_B · G) = sk_B · (sk_A · G)
 ```
 
-A figura abaixo ilustra a mesma ideia com o DH clássico usando `mod p`.
-![](/public/dh.png)
-
 HKDF transforma o segredo em material de chave apropriado, usando um salt e rótulos (`info`) para separar as chaves
 de cada direção. Ao contrário do Argon2, que é voltado para derivação de chaves a partir de senhas e é
 deliberadamente custoso, HKDF é uma função rápida para derivar chaves de um segredo de entrada já forte.
@@ -406,24 +352,3 @@ confere) — e ainda assim é uma mentira ("aprove a transferência", de novo).
 Para se defender cada cliente mantém **dois contadores por peer**:
 - `seq_send` começa em **0**, incrementando a cada mensagem.
 - `seq_recv` começa em **-1** e só avança quando chega exatamente o próximo número esperado.
-
-**Exemplo — contadores do Cliente A:**
-
-| Momento | `seq_send` (A) | `seq_recv` (A) | O que acontece |
-|---|---|---|---|
-| Após a FASE 8 | 0 | -1 | espera receber `seq_no` 0 |
-| ENVIA | 0 → 1 | -1 | frame sai com `seq_no` = 0 |
-| RECEBE | 1 | -1 → 0 | esperava 0 ✓; decifra |
-| ENVIA | 1 → 2 | 0 | frame sai com `seq_no` = 1 |
-| RECEBE | 2 | 0 → 1 | esperava 1 ✓; decifra |
-| Atacante reenvia o 1º frame de B | 2 | 1 | esperava 2, veio 0 → **rejeitado** |
-
-**Exemplo — contadores do Cliente B (espelho):**
-
-| Momento | `seq_send` (B) | `seq_recv` (B) | O que acontece |
-|---|---|---|---|
-| Após a FASE 8 | 0 | -1 | espera receber `seq_no` 0 |
-| RECEBE | 0 | -1 → 0 | esperava 0 ✓; decifra |
-| ENVIA | 0 → 1 | 0 | frame sai com `seq_no` = 0 |
-| RECEBE | 1 | 0 → 1 | esperava 1 ✓; decifra |
-| Frame com `seq_no` = 3 "do futuro" | 1 | 1 | esperava 2, veio 3 → **rejeitado** |
