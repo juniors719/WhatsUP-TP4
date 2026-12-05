@@ -47,7 +47,7 @@ roteamento das mensagens continua por UUID).
 
 ## Diagrama de sequência
 
-![](/public/DiagramaDeSequencia-WhatsUP.svg)
+![](/public/DiagramaDeSequencia.svg)
 
 ---
 
