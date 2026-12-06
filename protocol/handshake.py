@@ -84,11 +84,7 @@ def verify_server_handshake_response(
     pk_c_bytes: bytes,
     client_id_bytes: bytes
 ) -> bytes:
-    """Valida a identidade TLS da conexão e a assinatura da resposta de handshake.
-
-    ``server_certificate`` deve ser o certificado peer recebido da conexão TLS
-    já validada. Caminhos são aceitos para compatibilidade com ferramentas offline.
-    """
+   
     if len(response_payload) < 8:
         raise ValueError("Payload de handshake muito curto (menor que o cabeçalho mínimo)")
 

@@ -131,6 +131,12 @@ class TestTLSContexts(unittest.TestCase):
         ctx = server_context(self.cert_dir)
         self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_3)
         self.assertEqual(ctx.protocol, ssl.PROTOCOL_TLS_SERVER)
+        tls13_ciphers = [
+            cipher["name"]
+            for cipher in ctx.get_ciphers()
+            if cipher["protocol"] == "TLSv1.3"
+        ]
+        self.assertEqual(tls13_ciphers, ["TLS_AES_128_GCM_SHA256"])
 
     def test_server_context_raises_clear_error_when_files_missing(self):
         with tempfile.TemporaryDirectory() as empty_dir:
@@ -142,6 +148,12 @@ class TestTLSContexts(unittest.TestCase):
         self.assertEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_3)
         self.assertTrue(ctx.check_hostname)
         self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        tls13_ciphers = [
+            cipher["name"]
+            for cipher in ctx.get_ciphers()
+            if cipher["protocol"] == "TLSv1.3"
+        ]
+        self.assertEqual(tls13_ciphers, ["TLS_AES_128_GCM_SHA256"])
 
     def test_tls_1_3_handshake_succeeds_and_rejects_invalid_peers(self):
         async def run_scenarios():
@@ -169,7 +181,7 @@ class TestTLSContexts(unittest.TestCase):
                 ssl_obj = writer.get_extra_info("ssl_object")
                 self.assertEqual(ssl_obj.version(), "TLSv1.3")
                 cipher_name = ssl_obj.cipher()[0]
-                self.assertIn("TLS_", cipher_name)
+                self.assertEqual(cipher_name, "TLS_AES_128_GCM_SHA256")
                 writer.write(b"ping")
                 await writer.drain()
                 self.assertEqual(await reader.read(4), b"ping")

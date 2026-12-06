@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import socket
 import ssl
 from pathlib import Path
@@ -7,6 +9,34 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+
+TLS13_CIPHERSUITES = "TLS_AES_128_GCM_SHA256"
+
+
+def set_tls13_ciphersuites(ctx: ssl.SSLContext) -> ssl.SSLContext:
+    if hasattr(ctx, "set_ciphersuites"):
+        ctx.set_ciphersuites(TLS13_CIPHERSUITES)
+        return ctx
+
+    class PySSLContext(ctypes.Structure):
+        _fields_ = [
+            ("ob_refcnt", ctypes.c_ssize_t),
+            ("ob_type", ctypes.c_void_p),
+            ("ssl_ctx", ctypes.c_void_p),
+        ]
+
+    ssl_library_path = ctypes.util.find_library("ssl")
+    ssl_library = ctypes.CDLL(ssl_library_path)
+    set_ciphersuites = getattr(ssl_library, "SSL_CTX_set_ciphersuites", None)
+    set_ciphersuites.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    set_ciphersuites.restype = ctypes.c_int
+    python_context = ctypes.cast(id(ctx), ctypes.POINTER(PySSLContext)).contents
+    set_ciphersuites(
+        python_context.ssl_ctx,
+        TLS13_CIPHERSUITES.encode("ascii"),
+    )
+    return ctx
+
 
 def server_context(cert_dir: str | Path = "certs/tls") -> ssl.SSLContext:
     base_dir = Path(cert_dir)
@@ -22,7 +52,8 @@ def server_context(cert_dir: str | Path = "certs/tls") -> ssl.SSLContext:
 
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.load_cert_chain(certfile=str(fullchain_path), keyfile=str(privkey_path))
+    ctx = set_tls13_ciphersuites(ctx)
+    ctx.load_cert_chain(certfile=str(fullchain_path), keyfile=str(privkey_path)) 
     return ctx
 
 
@@ -62,6 +93,7 @@ def client_context(cafile: str | Path | None = None) -> ssl.SSLContext:
         cafile=str(cafile) if cafile is not None else None,
     )
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx = set_tls13_ciphersuites(ctx)
     ctx.check_hostname = True
     ctx.verify_mode = ssl.CERT_REQUIRED
     return ctx
