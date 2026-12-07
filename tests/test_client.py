@@ -10,10 +10,12 @@ from client import (
     add_peer,
     client_lock,
     format_auth_failure,
+    receive_messages,
     send_chat_message,
 )
 from client_terminal import terminal_chat
-from protocol.constants import AUTH_FAIL_REASONS
+from protocol.auth_frames import decode_authenticated_message, encode_auth_fail
+from protocol.constants import AUTH_FAIL_EXPIRED_TOKEN, AUTH_FAIL_REASONS
 from protocol.crypto import (
     encrypt_e2e_message,
     validate_and_decrypt_frame,
@@ -307,6 +309,78 @@ class TestClientPeerRegistration(unittest.TestCase):
             self.assertIn(reason, AUTH_ERROR_MESSAGES)
             msg = format_auth_failure(reason)
             self.assertTrue(len(msg) > 10)
+
+    def test_send_chat_message_wraps_e2e_frame_with_id_token_when_authenticated(self):
+        client_id = uuid.uuid4().bytes
+        peer_id = uuid.uuid4().bytes
+        sk, client_pk = generate_key_pair()
+        peer_sk, peer_pk = generate_key_pair()
+        peer_id_str = str(uuid.UUID(bytes=peer_id))
+        peers: dict[str, PeerData] = {}
+        writer = MemoryWriter()
+        history = {}
+        fake_auth = {
+            "id_token": "hdr.pay.sig-token",
+            "email": "alice@example.com",
+            "google_sub": "sub-alice",
+        }
+
+        async def send_auth_msg():
+            await add_peer(
+                peer_id_str,
+                peer_id,
+                serialize_public_key(peer_pk),
+                client_id,
+                sk,
+                self.salt_srv,
+            )
+            await send_chat_message(writer, client_id, peer_id_str, "Oi autenticado")
+
+        with (
+            patch("client.peers", peers),
+            patch("client.history", history),
+            patch("client.auth", fake_auth),
+        ):
+            asyncio.run(send_auth_msg())
+
+        self.assertEqual(len(writer.frames), 1)
+        framed = writer.frames[0]
+        envelope = framed[4:]
+        token_out, e2e_frame = decode_authenticated_message(envelope)
+        self.assertEqual(token_out, "hdr.pay.sig-token")
+
+        receiver_peers: dict[str, PeerData] = {}
+        with patch("client.peers", receiver_peers), patch("client.history", {}):
+            asyncio.run(
+                add_peer(
+                    str(uuid.UUID(bytes=client_id)),
+                    client_id,
+                    serialize_public_key(client_pk),
+                    peer_id,
+                    peer_sk,
+                    self.salt_srv,
+                )
+            )
+        _, plaintext = validate_and_decrypt_frame(e2e_frame, peer_id, receiver_peers)
+        self.assertEqual(plaintext.decode("utf-8"), "Oi autenticado")
+
+    def test_receive_messages_reports_server_auth_fail_on_message_rejection(self):
+        client_id = uuid.uuid4().bytes
+        sk, _ = generate_key_pair()
+        history = {}
+        fail_payload = encode_auth_fail(AUTH_FAIL_EXPIRED_TOKEN)
+
+        async def run_recv():
+            reader = asyncio.StreamReader()
+            reader.feed_data(len(fail_payload).to_bytes(4, "big") + fail_payload)
+            reader.feed_eof()
+            await receive_messages(reader, client_id, sk, b"unused-cert")
+
+        with patch("client.history", history):
+            asyncio.run(run_recv())
+
+        self.assertIn("*", history)
+        self.assertIn("Login expirado", history["*"][0]["message"])
 
 
 if __name__ == "__main__":

@@ -23,8 +23,10 @@ from protocol.auth import LoginError, run_login
 from protocol.auth_frames import (
     decode_auth_result,
     encode_auth,
+    encode_authenticated_message,
     recv_auth_frame,
     send_auth_frame,
+    send_authenticated_message_frame,
 )
 from protocol.constants import (
     AUTH_FAIL_BAD_AUDIENCE,
@@ -39,6 +41,7 @@ from protocol.constants import (
     AUTH_FAIL_NONCE_MISMATCH,
     AUTH_FAIL_SESSION_LIMIT,
     AUTH_FAIL_USER_BLOCKED,
+    AUTH_STATUS_FAIL,
     CLIENT_AUTH_TIMEOUT_SECONDS,
     MIN_E2E_FRAME_SIZE,
 )
@@ -209,6 +212,20 @@ async def main(runtime_cfg: Config | None = None):
         await writer.wait_closed()
         return
 
+    async def _send_authenticated_from_session(
+        chat_writer: asyncio.StreamWriter,
+        sender_id_bytes: bytes,
+        recipient_id_str: str,
+        message_text: str,
+    ) -> None:
+        await send_chat_message(
+            chat_writer,
+            sender_id_bytes,
+            recipient_id_str,
+            message_text,
+            id_token=auth["id_token"],
+        )
+
     receiver = asyncio.create_task(
         receive_messages(reader, id_a, sk_a, server_certificate=tls_server_certificate)
     )
@@ -219,7 +236,7 @@ async def main(runtime_cfg: Config | None = None):
             peers,
             history,
             client_lock,
-            send_chat_message,
+            _send_authenticated_from_session,
             user_email=verified_email,
         )
     except KeyboardInterrupt:
@@ -372,14 +389,16 @@ async def add_peer(
         }
 
 
-# FASE 9: cifrar e enviar uma mensagem E2E.
+# FASE 9: cifrar e enviar uma mensagem E2E autenticada com o ID Token OIDC.
 async def send_chat_message(
     writer: asyncio.StreamWriter,
     sender_id: bytes,
     recipient_id: str,
     message_text: str,
+    *,
+    id_token: str | None = None,
 ) -> None:
-    """Cifra e envia uma mensagem E2E para um peer conhecido."""
+    """Cifra uma mensagem E2E e envia ao servidor acompanhada do ID Token OIDC."""
     sender_id_bytes = sender_id
     recipient_id_bytes = UUID(recipient_id).bytes
     recipient_id_str = str(uuid.UUID(bytes=recipient_id_bytes))
@@ -398,7 +417,12 @@ async def send_chat_message(
             seq_send=peer["seq_send"],
         )
 
-        await send_frame(writer, frame)
+        token = id_token if id_token is not None else auth.get("id_token", "")
+        if token:
+            envelope = encode_authenticated_message(token, frame)
+            await send_authenticated_message_frame(writer, envelope)
+        else:
+            await send_frame(writer, frame)
         peer["seq_send"] = next_seq
         history.setdefault(recipient_id_str, []).append({
             "sender": str(uuid.UUID(bytes=sender_id_bytes)),
@@ -437,6 +461,20 @@ async def receive_messages(
                     )
 
         elif len(payload) < MIN_E2E_FRAME_SIZE:
+            if payload[:1] == bytes([AUTH_STATUS_FAIL]):
+                try:
+                    ok, reason = decode_auth_result(payload)
+                    if not ok:
+                        async with client_lock:
+                            history.setdefault("*", []).append(
+                                {
+                                    "sender": "*",
+                                    "message": f"Envio rejeitado pelo servidor: {format_auth_failure(reason)}",
+                                }
+                            )
+                        return
+                except ValueError:
+                    pass
             async with client_lock:
                 history.setdefault("*", []).append(
                     {"sender": "*", "message": f"Frame inesperado recebido ({len(payload)} bytes)."}

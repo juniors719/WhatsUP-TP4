@@ -77,7 +77,14 @@ class TestAdministrativeFrames(unittest.TestCase):
 
         self.assertEqual(ADMIN_HEADER_SIZE, 94)
         self.assertEqual(signature_size, RSA_SIGNATURE_SIZE)
-        self.assertEqual(len(frame), ADMIN_MIN_FRAME_SIZE)
+        expected_frame_size = (
+            ADMIN_HEADER_SIZE
+            + ADMIN_EMAIL_LENGTH_SIZE
+            + ADMIN_SIGNATURE_LENGTH_SIZE
+            + RSA_SIGNATURE_SIZE
+        )
+        self.assertEqual(len(frame), expected_frame_size)
+        self.assertGreaterEqual(len(frame), ADMIN_MIN_FRAME_SIZE)
 
     def test_admin_frame_carries_signed_email_and_rejects_email_tampering(self):
         email = "alice@example.com"

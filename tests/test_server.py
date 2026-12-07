@@ -13,11 +13,14 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import server
 from config import Config
 from protocol.admin import ADMIN_LEAVE, parse_admin_frame
-from protocol.auth_frames import decode_auth_result, encode_auth
+from protocol.auth_frames import decode_auth_result, encode_auth, encode_authenticated_message
 from protocol.constants import (
     AUTH_FAIL_BAD_SIGNATURE,
+    AUTH_FAIL_EXPIRED_TOKEN,
+    AUTH_FAIL_INVALID_TOKEN,
     AUTH_FAIL_MALFORMED,
     AUTH_FAIL_SESSION_LIMIT,
+    MIN_E2E_FRAME_SIZE,
 )
 from protocol.keys import generate_key_pair, serialize_public_key
 from tests.test_jwt_validation import FakeJWKS
@@ -80,7 +83,15 @@ class TestServerRegistration(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp_dir.cleanup()
 
-    def _mint_token(self, nonce: str, *, sub: str = "sub-alice", email: str = "alice@example.com"):
+    def _mint_token(
+        self,
+        nonce: str,
+        *,
+        sub: str = "sub-alice",
+        email: str = "alice@example.com",
+        exp_offset: int = 3600,
+        iat_offset: int = -5,
+    ):
         now = int(time.time())
         return jwt.encode(
             {
@@ -91,8 +102,8 @@ class TestServerRegistration(unittest.TestCase):
                 "email_verified": True,
                 "name": "Alice",
                 "nonce": nonce,
-                "iat": now - 5,
-                "exp": now + 3600,
+                "iat": now + iat_offset,
+                "exp": now + exp_offset,
             },
             self.oidc_priv_key,
             algorithm="RS256",
@@ -315,6 +326,154 @@ class TestServerRegistration(unittest.TestCase):
         self.assertEqual(leave_ann.announcement_type, ADMIN_LEAVE)
         self.assertEqual(leave_ann.email, "bob@example.com")
         self.assertNotIn(str(uuid.UUID(bytes=bob_id)), active_sessions)
+
+    def test_handle_client_verifies_oidc_token_on_each_relayed_message(self):
+        recipient_writer = CaptureWriter()
+        recipient_id = uuid.uuid4().bytes
+        recipient_id_str = str(uuid.UUID(bytes=recipient_id))
+        _, recipient_pk = generate_key_pair()
+
+        sender_id = uuid.uuid4().bytes
+        _, sender_pk = generate_key_pair()
+        sender_nonce = secrets.token_urlsafe(32)
+        sender_token = self._mint_token(sender_nonce, sub="sub-bob", email="bob@example.com")
+        sender_auth = encode_auth(sender_token, sender_nonce)
+        sender_reg = sender_id + serialize_public_key(sender_pk)
+
+        # Frame E2E simulado (>= 68B) endereçado ao recipient_id
+        e2e_frame = (
+            b"\x01" * 12
+            + sender_id
+            + recipient_id
+            + (0).to_bytes(8, "big")
+            + b"\xEE" * 24
+        )
+        self.assertGreaterEqual(len(e2e_frame), MIN_E2E_FRAME_SIZE)
+        msg_envelope = encode_authenticated_message(sender_token, e2e_frame)
+
+        sender_writer = CaptureWriter()
+        active_sessions = {
+            recipient_id_str: {
+                "writer": recipient_writer,
+                "public_key": recipient_pk,
+                "client_id_bytes": recipient_id,
+                "pk_bytes": serialize_public_key(recipient_pk),
+                "google_sub": "sub-alice",
+                "email": "alice@example.com",
+                "nonce": "n-alice",
+                "seq_send": 0,
+                "seq_recv": -1,
+                "salt": b"A" * 16,
+            }
+        }
+
+        async def run_valid_relay():
+            reader = asyncio.StreamReader()
+            reader.feed_data(len(sender_auth).to_bytes(4, "big") + sender_auth)
+            reader.feed_data(len(sender_reg).to_bytes(4, "big") + sender_reg)
+            reader.feed_data(len(msg_envelope).to_bytes(4, "big") + msg_envelope)
+            reader.feed_eof()
+            with (
+                patch.object(server, "sessions", active_sessions),
+                patch.object(server, "SERVER_PRIV_KEY", self.server_private_key),
+                patch.object(server, "SERVER_CERT_BYTES", self.server_cert_bytes),
+            ):
+                await server.handle_client(
+                    reader, sender_writer, runtime_cfg=_make_cfg(), jwks=self.oidc_jwks
+                )
+
+        asyncio.run(run_valid_relay())
+        # Alice recebeu JOIN, o frame E2E puro (sem o id_token!) e LEAVE
+        self.assertEqual(len(recipient_writer.frames), 3)
+        self.assertEqual(recipient_writer.frames[1][4:], e2e_frame)
+
+    def test_handle_client_rejects_message_without_token_or_with_invalid_token(self):
+        scenarios = [
+            ("raw_without_token", None, AUTH_FAIL_MALFORMED),
+            ("expired_token", "expired", AUTH_FAIL_EXPIRED_TOKEN),
+            ("tampered_token", "tampered", AUTH_FAIL_BAD_SIGNATURE),
+            ("other_user_sub", "other_sub", AUTH_FAIL_INVALID_TOKEN),
+        ]
+
+        for label, mode, expected_reason in scenarios:
+            with self.subTest(scenario=label):
+                recipient_writer = CaptureWriter()
+                recipient_id = uuid.uuid4().bytes
+                recipient_id_str = str(uuid.UUID(bytes=recipient_id))
+                _, recipient_pk = generate_key_pair()
+
+                sender_id = uuid.uuid4().bytes
+                _, sender_pk = generate_key_pair()
+                sender_nonce = secrets.token_urlsafe(32)
+                login_token = self._mint_token(sender_nonce, sub="sub-bob", email="bob@example.com")
+                sender_auth = encode_auth(login_token, sender_nonce)
+                sender_reg = sender_id + serialize_public_key(sender_pk)
+
+                e2e_frame = (
+                    b"\x01" * 12
+                    + sender_id
+                    + recipient_id
+                    + (0).to_bytes(8, "big")
+                    + b"\xEE" * 24
+                )
+
+                if mode is None:
+                    outgoing = e2e_frame
+                elif mode == "expired":
+                    bad_tok = self._mint_token(
+                        sender_nonce, sub="sub-bob", email="bob@example.com",
+                        iat_offset=-7200, exp_offset=-120,
+                    )
+                    outgoing = encode_authenticated_message(bad_tok, e2e_frame)
+                elif mode == "tampered":
+                    h, p, s = login_token.split(".")
+                    flipped = ("A" if s[0] != "A" else "B") + s[1:]
+                    outgoing = encode_authenticated_message(f"{h}.{p}.{flipped}", e2e_frame)
+                else:
+                    other_tok = self._mint_token(
+                        sender_nonce, sub="sub-invasor", email="bob@example.com"
+                    )
+                    outgoing = encode_authenticated_message(other_tok, e2e_frame)
+
+                sender_writer = CaptureWriter()
+                active_sessions = {
+                    recipient_id_str: {
+                        "writer": recipient_writer,
+                        "public_key": recipient_pk,
+                        "client_id_bytes": recipient_id,
+                        "pk_bytes": serialize_public_key(recipient_pk),
+                        "google_sub": "sub-alice",
+                        "email": "alice@example.com",
+                        "nonce": "n-alice",
+                        "seq_send": 0,
+                        "seq_recv": -1,
+                        "salt": b"A" * 16,
+                    }
+                }
+
+                async def run_rejected():
+                    reader = asyncio.StreamReader()
+                    reader.feed_data(len(sender_auth).to_bytes(4, "big") + sender_auth)
+                    reader.feed_data(len(sender_reg).to_bytes(4, "big") + sender_reg)
+                    reader.feed_data(len(outgoing).to_bytes(4, "big") + outgoing)
+                    reader.feed_eof()
+                    with (
+                        patch.object(server, "sessions", active_sessions),
+                        patch.object(server, "SERVER_PRIV_KEY", self.server_private_key),
+                        patch.object(server, "SERVER_CERT_BYTES", self.server_cert_bytes),
+                    ):
+                        await server.handle_client(
+                            reader, sender_writer, runtime_cfg=_make_cfg(), jwks=self.oidc_jwks
+                        )
+
+                asyncio.run(run_rejected())
+                # O destinatário recebeu apenas JOIN e LEAVE — nenhuma mensagem foi encaminhada!
+                self.assertEqual(len(recipient_writer.frames), 2)
+                # O remetente recebeu AUTH_FAIL com o motivo esperado e teve conexão encerrada
+                ok, reason = decode_auth_result(sender_writer.frames[-1][4:])
+                self.assertFalse(ok)
+                self.assertEqual(reason, expected_reason)
+                self.assertTrue(sender_writer.closed)
 
 
 if __name__ == "__main__":

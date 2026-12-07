@@ -9,17 +9,24 @@ import unittest
 from protocol.auth_frames import (
     decode_auth,
     decode_auth_result,
+    decode_authenticated_message,
     encode_auth,
     encode_auth_fail,
     encode_auth_ok,
+    encode_authenticated_message,
     recv_auth_frame,
+    recv_relay_frame,
     send_auth_frame,
+    send_authenticated_message_frame,
 )
 from protocol.constants import (
     AUTH_FAIL_BAD_SIGNATURE,
     AUTH_FAIL_REASONS,
     AUTH_NONCE_LENGTH,
+    MAX_AUTH_MESSAGE_PAYLOAD,
     MAX_AUTH_PAYLOAD,
+    MAX_FRAME_SIZE,
+    MIN_E2E_FRAME_SIZE,
 )
 
 
@@ -127,6 +134,53 @@ class TestAuthFrames(unittest.TestCase):
         fail_writer = MemoryWriter()
         asyncio.run(send_auth_frame(fail_writer, encode_auth_fail(AUTH_FAIL_BAD_SIGNATURE)))
         self.assertEqual(int.from_bytes(fail_writer.data[:4], "big"), len(fail_writer.data) - 4)
+
+    def test_authenticated_message_envelope_roundtrip_and_validation(self):
+        token = "header.payload.signature-" + ("x" * 1000)
+        e2e_frame = b"\xAB" * MIN_E2E_FRAME_SIZE
+        envelope = encode_authenticated_message(token, e2e_frame)
+        decoded_token, decoded_frame = decode_authenticated_message(envelope)
+        self.assertEqual(decoded_token, token)
+        self.assertEqual(decoded_frame, e2e_frame)
+
+        # Roundtrip em stream com envelope maior que MAX_FRAME_SIZE (4200B), usando frame E2E máximo
+        max_e2e = b"\xCD" * MAX_FRAME_SIZE
+        large_env = encode_authenticated_message(token, max_e2e)
+        self.assertGreater(len(large_env), MAX_FRAME_SIZE)
+        writer = MemoryWriter()
+
+        async def relay_roundtrip():
+            await send_authenticated_message_frame(writer, large_env)
+            reader = asyncio.StreamReader()
+            reader.feed_data(bytes(writer.data))
+            reader.feed_eof()
+            received = await recv_relay_frame(reader)
+            return decode_authenticated_message(received)
+
+        tok_out, e2e_out = asyncio.run(relay_roundtrip())
+        self.assertEqual(tok_out, token)
+        self.assertEqual(e2e_out, max_e2e)
+
+        # Frame E2E cru (sem cabeçalho WUM1) e envelopes inválidos devem falhar
+        with self.assertRaises(ValueError):
+            decode_authenticated_message(e2e_frame)
+        with self.assertRaises(ValueError):
+            decode_authenticated_message(envelope[:-1])
+        with self.assertRaises(ValueError):
+            encode_authenticated_message("", e2e_frame)
+        with self.assertRaises(ValueError):
+            encode_authenticated_message(token, b"\x00" * (MIN_E2E_FRAME_SIZE - 1))
+        with self.assertRaises(ValueError):
+            encode_authenticated_message(token, b"\x00" * (MAX_FRAME_SIZE + 1))
+
+        async def recv_oversized_relay():
+            reader = asyncio.StreamReader()
+            reader.feed_data((MAX_AUTH_MESSAGE_PAYLOAD + 1).to_bytes(4, "big"))
+            reader.feed_eof()
+            await recv_relay_frame(reader)
+
+        with self.assertRaises(ValueError):
+            asyncio.run(recv_oversized_relay())
 
 
 if __name__ == "__main__":

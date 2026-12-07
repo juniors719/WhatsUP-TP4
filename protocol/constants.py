@@ -34,6 +34,8 @@ ADMIN_MAX_FRAME_SIZE = MAX_FRAME_SIZE
 
 # Constantes do protocolo de autenticação OIDC (TP4)
 MAX_AUTH_PAYLOAD = 8192             # Limite máximo do frame AUTH (8 KiB)
+MSG_AUTH_MAGIC = b"WUM1"            # Envelope autenticado de mensagem E2E (token + frame E2E)
+MAX_AUTH_MESSAGE_PAYLOAD = 16384    # Limite do envelope de mensagem autenticada (16 KiB)
 AUTH_NONCE_LENGTH = 43              # secrets.token_urlsafe(32) -> 43 chars ASCII
 AUTH_STATUS_FAIL = 0x00
 AUTH_STATUS_OK = 0x01

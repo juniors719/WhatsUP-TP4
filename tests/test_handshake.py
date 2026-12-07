@@ -150,7 +150,9 @@ class TestHandshake(unittest.TestCase):
                 self.priv_key, self.cert_bytes, client_pk_bytes, client_id
             )
 
-            with self.assertRaisesRegex(ValueError, "Pinning"):
+            with self.assertRaisesRegex(
+                ValueError, "não corresponde ao certificado validado pelo TLS"
+            ):
                 verify_server_handshake_response(
                     response, str(other_cert_path), client_pk_bytes, client_id
                 )

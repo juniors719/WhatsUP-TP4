@@ -1,9 +1,10 @@
-"""Codecs e framing do protocolo de autenticação OIDC (AUTH / AUTH_OK / AUTH_FAIL).
+"""Codecs e framing do protocolo de autenticação OIDC (AUTH / AUTH_OK / AUTH_FAIL / MSG_AUTH).
 
 Wire format (prefixado por 4 bytes big-endian com o tamanho do payload):
 - AUTH      (C -> S): token_len(4B) || id_token(UTF-8) || nonce(43B ASCII)
 - AUTH_OK   (S -> C): status(1B=0x01) || email_len(4B) || email(UTF-8)
 - AUTH_FAIL (S -> C): status(1B=0x00) || reason_len(4B) || reason(UTF-8)
+- MSG_AUTH  (C -> S): b"WUM1"(4B) || token_len(4B) || id_token(UTF-8) || frame_len(4B) || e2e_frame
 """
 
 from __future__ import annotations
@@ -15,7 +16,11 @@ from protocol.constants import (
     AUTH_NONCE_LENGTH,
     AUTH_STATUS_FAIL,
     AUTH_STATUS_OK,
+    MAX_AUTH_MESSAGE_PAYLOAD,
     MAX_AUTH_PAYLOAD,
+    MAX_FRAME_SIZE,
+    MIN_E2E_FRAME_SIZE,
+    MSG_AUTH_MAGIC,
 )
 
 
@@ -114,6 +119,72 @@ def decode_auth_result(payload: bytes) -> tuple[bool, str]:
     return (status == AUTH_STATUS_OK), value
 
 
+def encode_authenticated_message(id_token: str, e2e_frame: bytes) -> bytes:
+    """Empacota uma mensagem E2E junto com o ID Token OIDC para validação por mensagem."""
+    if not isinstance(id_token, str) or not id_token:
+        raise ValueError("id_token deve ser uma string não vazia")
+    if not isinstance(e2e_frame, (bytes, bytearray)):
+        raise ValueError("e2e_frame deve ser bytes")
+    frame_bytes = bytes(e2e_frame)
+    if len(frame_bytes) < MIN_E2E_FRAME_SIZE or len(frame_bytes) > MAX_FRAME_SIZE:
+        raise ValueError(
+            f"e2e_frame deve ter entre {MIN_E2E_FRAME_SIZE} e {MAX_FRAME_SIZE} bytes"
+        )
+
+    token_bytes = id_token.encode("utf-8")
+    if len(token_bytes) > MAX_AUTH_PAYLOAD:
+        raise ValueError(f"id_token excede o limite de {MAX_AUTH_PAYLOAD} bytes")
+
+    payload = (
+        MSG_AUTH_MAGIC
+        + len(token_bytes).to_bytes(4, "big")
+        + token_bytes
+        + len(frame_bytes).to_bytes(4, "big")
+        + frame_bytes
+    )
+    if len(payload) > MAX_AUTH_MESSAGE_PAYLOAD:
+        raise ValueError(
+            f"Mensagem autenticada excede o limite de {MAX_AUTH_MESSAGE_PAYLOAD} bytes"
+        )
+    return payload
+
+
+def decode_authenticated_message(payload: bytes) -> tuple[str, bytes]:
+    """Extrai (id_token, e2e_frame) de um envelope MSG_AUTH validando limites e formato."""
+    if len(payload) > MAX_AUTH_MESSAGE_PAYLOAD:
+        raise ValueError(
+            f"Envelope de mensagem excede o limite de {MAX_AUTH_MESSAGE_PAYLOAD} bytes"
+        )
+    min_len = len(MSG_AUTH_MAGIC) + 4 + 1 + 4 + MIN_E2E_FRAME_SIZE
+    if len(payload) < min_len or not payload.startswith(MSG_AUTH_MAGIC):
+        raise ValueError("Envelope de mensagem sem cabeçalho MSG_AUTH válido")
+
+    offset = len(MSG_AUTH_MAGIC)
+    token_len = int.from_bytes(payload[offset : offset + 4], "big")
+    offset += 4
+    if token_len == 0 or token_len > MAX_AUTH_PAYLOAD:
+        raise ValueError("Tamanho de id_token inválido no envelope de mensagem")
+    if len(payload) < offset + token_len + 4 + MIN_E2E_FRAME_SIZE:
+        raise ValueError("Envelope de mensagem truncado no id_token")
+
+    token_bytes = payload[offset : offset + token_len]
+    offset += token_len
+
+    frame_len = int.from_bytes(payload[offset : offset + 4], "big")
+    offset += 4
+    if frame_len < MIN_E2E_FRAME_SIZE or frame_len > MAX_FRAME_SIZE:
+        raise ValueError("Tamanho de frame E2E inválido no envelope de mensagem")
+    if len(payload) != offset + frame_len:
+        raise ValueError("Comprimento do envelope de mensagem inconsistente")
+
+    try:
+        id_token = token_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("id_token UTF-8 inválido no envelope de mensagem") from exc
+
+    return id_token, payload[offset:]
+
+
 async def send_auth_frame(writer: asyncio.StreamWriter, payload: bytes) -> None:
     """Envia um frame de autenticação respeitando MAX_AUTH_PAYLOAD (8 KiB)."""
     if len(payload) > MAX_AUTH_PAYLOAD:
@@ -128,4 +199,27 @@ async def recv_auth_frame(reader: asyncio.StreamReader) -> bytes:
     length = int.from_bytes(length_bytes, "big")
     if length > MAX_AUTH_PAYLOAD:
         raise ValueError(f"Frame AUTH recebido excede o limite máximo de {MAX_AUTH_PAYLOAD} bytes")
+    return await reader.readexactly(length)
+
+
+async def send_authenticated_message_frame(
+    writer: asyncio.StreamWriter, payload: bytes
+) -> None:
+    """Envia um envelope MSG_AUTH respeitando MAX_AUTH_MESSAGE_PAYLOAD (16 KiB)."""
+    if len(payload) > MAX_AUTH_MESSAGE_PAYLOAD:
+        raise ValueError(
+            f"Envelope MSG_AUTH excede o limite máximo de {MAX_AUTH_MESSAGE_PAYLOAD} bytes"
+        )
+    writer.write(len(payload).to_bytes(4, "big") + payload)
+    await writer.drain()
+
+
+async def recv_relay_frame(reader: asyncio.StreamReader) -> bytes:
+    """Recebe um frame pós-registro no servidor (até MAX_AUTH_MESSAGE_PAYLOAD)."""
+    length_bytes = await reader.readexactly(4)
+    length = int.from_bytes(length_bytes, "big")
+    if length > MAX_AUTH_MESSAGE_PAYLOAD:
+        raise ValueError(
+            f"Frame recebido no relay excede o limite máximo de {MAX_AUTH_MESSAGE_PAYLOAD} bytes"
+        )
     return await reader.readexactly(length)

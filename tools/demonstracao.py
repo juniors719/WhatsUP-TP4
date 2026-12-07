@@ -22,8 +22,10 @@ from protocol.admin import verify_admin_frame
 from protocol.auth_frames import (
     decode_auth_result,
     encode_auth,
+    encode_authenticated_message,
     recv_auth_frame,
     send_auth_frame,
+    send_authenticated_message_frame,
 )
 from protocol.crypto import decrypt_e2e_message, derive_e2e_keys, encrypt_e2e_message
 from protocol.framing import recv_frame, send_frame
@@ -42,6 +44,7 @@ def create_demo_tls_pki(directory: Path) -> Path:
     now = datetime.now(timezone.utc)
     ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "WhatsUp Demo CA")])
+    ca_ski = x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key())
     ca_cert = (
         x509.CertificateBuilder()
         .subject_name(ca_name)
@@ -65,6 +68,11 @@ def create_demo_tls_pki(directory: Path) -> Path:
             ),
             critical=True,
         )
+        .add_extension(ca_ski, critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski),
+            critical=False,
+        )
         .sign(ca_key, hashes.SHA256())
     )
 
@@ -85,6 +93,14 @@ def create_demo_tls_pki(directory: Path) -> Path:
         )
         .add_extension(
             x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+            critical=False,
+        )
+        .add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(server_key.public_key()),
+            critical=False,
+        )
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_subject_key_identifier(ca_ski),
             critical=False,
         )
         .add_extension(
@@ -416,7 +432,7 @@ async def run_demo() -> None:
                     announcement_b_knows_a.salt_srv,
                 )
 
-                print("\n[2/4] O relay encaminha a mensagem, mas nao tem as chaves E2E")
+                print("\n[2/4] O relay valida o ID Token na mensagem e encaminha sem decifrar")
                 e2e_frame, _ = encrypt_e2e_message(
                     id_a,
                     id_b,
@@ -425,7 +441,10 @@ async def run_demo() -> None:
                     iv_a,
                     0,
                 )
-                await send_frame(writer_a, e2e_frame)
+                await send_authenticated_message_frame(
+                    writer_a,
+                    encode_authenticated_message(token_a, e2e_frame),
+                )
                 relayed_frame = await asyncio.wait_for(recv_frame(reader_b), timeout=3.0)
 
                 relay_sessions = list(server_sessions.values())
@@ -532,7 +551,43 @@ async def run_demo() -> None:
                     f"motivo={reason_forged!r}"
                 )
 
-                await close_writers([writer_unauth, writer_forged])
+                reader_msg_unauth, writer_msg_unauth = await connect_demo_client()
+                nonce_msg = secrets.token_urlsafe(32)
+                tok_msg = create_demo_id_token(
+                    oidc_private_key,
+                    nonce_msg,
+                    "demo-sub-msg",
+                    "charlie@demo.invalid",
+                )
+                await client.authenticate_with_server(
+                    reader_msg_unauth,
+                    writer_msg_unauth,
+                    tok_msg,
+                    nonce_msg,
+                )
+                cid_msg = uuid.uuid4().bytes
+                _, pub_msg = generate_key_pair()
+                await send_frame(writer_msg_unauth, cid_msg + serialize_public_key(pub_msg))
+                await recv_frame(reader_msg_unauth)  # handshake
+                await recv_frame(reader_msg_unauth)  # num_peers = 0
+                raw_e2e_without_token = (
+                    b"\x01" * 12
+                    + cid_msg
+                    + uuid.uuid4().bytes
+                    + (0).to_bytes(8, "big")
+                    + b"\xAA" * 20
+                )
+                await send_frame(writer_msg_unauth, raw_e2e_without_token)
+                accepted_msg, reason_msg = decode_auth_result(
+                    await recv_auth_frame(reader_msg_unauth)
+                )
+                assert not accepted_msg and reason_msg == "malformed"
+                print(
+                    f"  Mensagem enviada sem ID Token OIDC: AUTH_OK={accepted_msg}, "
+                    f"motivo={reason_msg!r}"
+                )
+
+                await close_writers([writer_unauth, writer_forged, writer_msg_unauth])
                 await proxy.close()
                 print("\n[OK] As tres propriedades foram demonstradas.")
             finally:

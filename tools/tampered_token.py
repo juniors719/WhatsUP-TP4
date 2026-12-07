@@ -24,7 +24,14 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import client
 import server
 from config import Config, load_config
-from protocol.auth_frames import decode_auth_result, encode_auth, recv_auth_frame, send_auth_frame
+from protocol.auth_frames import (
+    decode_auth_result,
+    encode_auth,
+    encode_authenticated_message,
+    recv_auth_frame,
+    send_auth_frame,
+    send_authenticated_message_frame,
+)
 from protocol.framing import send_frame
 from protocol.keys import generate_key_pair, serialize_public_key
 from protocol.tls import server_context
@@ -203,12 +210,22 @@ async def run_local_demo() -> None:
                 print(f"[4] 2ª sessão p/ {email4} (max=1)     -> AUTH_OK={ok5}, motivo={reason5!r}")
                 assert not ok5 and reason5 == "session_limit"
 
+                # 5) Envio de mensagem na sessão já autenticada usando token adulterado -> bad_signature
+                bad_msg_token = _tamper_jwt_payload(mint(n4, "sub-dup", "alice@ufc.br"))
+                dummy_e2e = b"\x01" * 12 + uuid.uuid4().bytes * 2 + (0).to_bytes(8, "big") + b"\xEE" * 20
+                await send_authenticated_message_frame(
+                    w4, encode_authenticated_message(bad_msg_token, dummy_e2e)
+                )
+                ok6, reason6 = decode_auth_result(await recv_auth_frame(r4))
+                print(f"[5] Mensagem enviada c/ token adulterado -> AUTH_OK={ok6}, motivo={reason6!r}")
+                assert not ok6 and reason6 == "bad_signature"
+
                 w4.close()
                 w5.close()
                 await w4.wait_closed()
                 await w5.wait_closed()
 
-    print("\n[OK] Todos os 4 cenários de rejeição confirmados!")
+    print("\n[OK] Todos os 5 cenários de rejeição confirmados!")
 
 
 def main() -> None:

@@ -13,7 +13,40 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 TLS13_CIPHERSUITES = "TLS_AES_128_GCM_SHA256"
 
 
+def _load_ssl_cdll() -> ctypes.CDLL:
+    """Localiza e carrega a biblioteca OpenSSL compartilhada (Windows e POSIX)."""
+    candidates: list[str] = []
+    found = ctypes.util.find_library("ssl")
+    if found:
+        candidates.append(found)
+
+    # No Windows, ctypes.util.find_library("ssl") retorna None porque o Python
+    # embute a libssl-*.dll no mesmo diretório do módulo nativo _ssl.pyd.
+    ssl_ext = getattr(ssl, "_ssl", None)
+    ssl_file = getattr(ssl_ext, "__file__", None)
+    if ssl_file:
+        dll_dir = Path(ssl_file).resolve().parent
+        for dll_path in sorted(dll_dir.glob("libssl*.dll")):
+            candidates.append(str(dll_path))
+
+    candidates.extend(("libssl-3-x64.dll", "libssl-3.dll", "libssl-1_1-x64.dll"))
+
+    for candidate in candidates:
+        try:
+            lib = ctypes.CDLL(candidate)
+            if hasattr(lib, "SSL_CTX_set_ciphersuites"):
+                return lib
+        except OSError:
+            continue
+
+    raise RuntimeError(
+        "Não foi possível localizar a biblioteca OpenSSL (SSL_CTX_set_ciphersuites) "
+        "para configurar a cipher suite TLS 1.3."
+    )
+
+
 def set_tls13_ciphersuites(ctx: ssl.SSLContext) -> ssl.SSLContext:
+    """Restringe as cipher suites TLS 1.3 negociáveis no SSLContext."""
     if hasattr(ctx, "set_ciphersuites"):
         ctx.set_ciphersuites(TLS13_CIPHERSUITES)
         return ctx
@@ -25,16 +58,17 @@ def set_tls13_ciphersuites(ctx: ssl.SSLContext) -> ssl.SSLContext:
             ("ssl_ctx", ctypes.c_void_p),
         ]
 
-    ssl_library_path = ctypes.util.find_library("ssl")
-    ssl_library = ctypes.CDLL(ssl_library_path)
-    set_ciphersuites = getattr(ssl_library, "SSL_CTX_set_ciphersuites", None)
+    ssl_library = _load_ssl_cdll()
+    set_ciphersuites = ssl_library.SSL_CTX_set_ciphersuites
     set_ciphersuites.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
     set_ciphersuites.restype = ctypes.c_int
     python_context = ctypes.cast(id(ctx), ctypes.POINTER(PySSLContext)).contents
-    set_ciphersuites(
+    result = set_ciphersuites(
         python_context.ssl_ctx,
         TLS13_CIPHERSUITES.encode("ascii"),
     )
+    if result != 1:
+        raise ssl.SSLError(f"Falha ao configurar cipher suite TLS 1.3 ({TLS13_CIPHERSUITES})")
     return ctx
 
 

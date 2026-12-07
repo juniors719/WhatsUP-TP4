@@ -13,12 +13,15 @@ from protocol.admin import (
 )
 from protocol.auth_frames import (
     decode_auth,
+    decode_authenticated_message,
     encode_auth_fail,
     encode_auth_ok,
     recv_auth_frame,
+    recv_relay_frame,
     send_auth_frame,
 )
 from protocol.constants import (
+    AUTH_FAIL_INVALID_TOKEN,
     AUTH_FAIL_MALFORMED,
     AUTH_FAIL_SESSION_LIMIT,
     AUTH_TIMEOUT_SECONDS,
@@ -42,6 +45,7 @@ class SessionData(TypedDict):
     pk_bytes: bytes
     google_sub: str
     email: str
+    nonce: str
     seq_send: int
     seq_recv: int
     salt: bytes
@@ -67,7 +71,7 @@ async def authenticate_connection(
     *,
     jwks: Any | None = None,
     auth_timeout: float = AUTH_TIMEOUT_SECONDS,
-) -> tuple[str, str]:
+) -> tuple[str, str, str]:
 
     peername = writer.get_extra_info("peername")
 
@@ -115,7 +119,38 @@ async def authenticate_connection(
     domain = email.rsplit("@", 1)[1].lower()
     print(f"[AUTH] Usuário autenticado: sub={google_sub}, email={email}, dominio={domain}")
     await send_auth_frame(writer, encode_auth_ok(email))
-    return google_sub, email
+    return google_sub, email, nonce
+
+
+async def verify_message_authorization(
+    id_token: str,
+    expected_nonce: str,
+    expected_sub: str,
+    runtime_cfg: Config,
+    *,
+    jwks: Any | None = None,
+) -> dict[str, Any]:
+    """Valida o ID Token OIDC enviado junto a cada mensagem antes de encaminhá-la."""
+    claims = await asyncio.to_thread(
+        validate_id_token,
+        id_token,
+        expected_nonce,
+        runtime_cfg.google_client_id,
+        jwks=jwks,
+    )
+    if claims.get("sub") != expected_sub:
+        raise AuthError(
+            AUTH_FAIL_INVALID_TOKEN,
+            "ID Token não corresponde ao usuário autenticado na sessão",
+        )
+    authorize_user(
+        claims,
+        active_user_sessions=0,
+        allowed_domains=runtime_cfg.allowed_email_domains,
+        blocked_subs=runtime_cfg.blocked_google_subs,
+        max_sessions_per_user=runtime_cfg.max_sessions_per_user,
+    )
+    return claims
 
 
 # ---------------------------------------------------------------------------------
@@ -136,7 +171,7 @@ async def handle_client(
 
     try:
         # FASE 3: exige AUTH e valida a identidade OIDC antes de aceitar o registro.
-        google_sub, user_email = await authenticate_connection(
+        google_sub, user_email, session_nonce = await authenticate_connection(
             reader,
             writer,
             active_cfg,
@@ -150,15 +185,46 @@ async def handle_client(
             writer,
             google_sub=google_sub,
             email=user_email,
+            nonce=session_nonce,
             max_sessions_per_user=active_cfg.max_sessions_per_user,
         )
 
-        # Depois do registro, apenas retransmite frames E2E; não decifra mensagens.
+        # Depois do registro, exige o ID Token OIDC válido em cada mensagem enviada
+        # antes de encaminhar apenas o frame E2E (sem decifrar o conteúdo).
         while True:
-            payload = await recv_frame(reader)
+            payload = await recv_relay_frame(reader)
 
-            if len(payload) >= MIN_E2E_FRAME_SIZE:
-                recipient_id_bytes = payload[
+            try:
+                msg_token, e2e_frame = decode_authenticated_message(payload)
+            except ValueError:
+                print(
+                    f"[Relay/AUTH] Mensagem sem envelope OIDC válido de "
+                    f"{user_email or client_id_str or peername}: {AUTH_FAIL_MALFORMED}"
+                )
+                await send_auth_frame(writer, encode_auth_fail(AUTH_FAIL_MALFORMED))
+                raise AuthError(
+                    AUTH_FAIL_MALFORMED,
+                    "Mensagem enviada sem token OIDC válido",
+                )
+
+            try:
+                await verify_message_authorization(
+                    msg_token,
+                    session_nonce,
+                    google_sub,
+                    active_cfg,
+                    jwks=jwks,
+                )
+            except AuthError as err:
+                print(
+                    f"[Relay/AUTH] Envio de mensagem rejeitado para "
+                    f"sub={google_sub}, email={user_email}: {err.reason}"
+                )
+                await send_auth_frame(writer, encode_auth_fail(err.reason))
+                raise
+
+            if len(e2e_frame) >= MIN_E2E_FRAME_SIZE:
+                recipient_id_bytes = e2e_frame[
                     NONCE_SIZE + CLIENT_ID_SIZE : NONCE_SIZE + 2 * CLIENT_ID_SIZE
                 ]
                 recipient_id_str = str(uuid.UUID(bytes=recipient_id_bytes))
@@ -166,10 +232,11 @@ async def handle_client(
                 async with sessions_lock:
                     if recipient_id_str in sessions:
                         recipient_writer = sessions[recipient_id_str]["writer"]
-                        await send_frame(recipient_writer, payload)
+                        await send_frame(recipient_writer, e2e_frame)
                         print(
-                            f"[Relay] Frame E2E encaminhado de {client_id_str} "
-                            f"para {recipient_id_str} ({len(payload)} bytes)"
+                            f"[Relay] Token OIDC verificado ({user_email}); frame E2E "
+                            f"encaminhado de {client_id_str} para {recipient_id_str} "
+                            f"({len(e2e_frame)} bytes)"
                         )
                     else:
                         print(f"[Relay] Destinatário {recipient_id_str} não encontrado.")
@@ -227,6 +294,7 @@ async def registration(
     google_sub: str = "",
     email: str = "",
     max_sessions_per_user: int | None = None,
+    nonce: str = "",
 ):
     """Recebe o registro (FASE 4), envia o handshake (FASE 5) e registra/anuncia peers (FASE 7)."""
     if SERVER_PRIV_KEY is None or SERVER_CERT_BYTES is None:
@@ -273,6 +341,7 @@ async def registration(
             "pk_bytes": pk_c_bytes,
             "google_sub": google_sub,
             "email": email,
+            "nonce": nonce,
             "seq_send": 0,
             "seq_recv": -1,
             "salt": salt_srv,

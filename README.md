@@ -22,13 +22,13 @@ As fases do protocolo estão implementadas em mais de um arquivo. Use este mapa.
 | 0 - Credenciais e TLS 1.3 do servidor | `server.main()` chama `load_server_identity()` e `server_context()`|
 | 1 - Login Google (PKCE) | `client.main()` chama `run_login()`, `LoopbackCallbackServer`, `exchange_code_for_token()`. |
 | 2 - Túnel TLS 1.3 | `client.connect_tls()` usa `client_context()`. |
-| 3 - Frame AUTH e validação OIDC | `client.authenticate_with_server()` monta o frame com `auth_frames.py`; `server.authenticate_connection()` valida com `validate_id_token()` e `authorize_user()`  |
+| 3 - Frame AUTH e validação OIDC | `client.authenticate_with_server()` monta o frame com `auth_frames.py`; `server.authenticate_connection()` valida com `validate_id_token()` e `authorize_user()` na conexão inicial; `server.verify_message_authorization()` revalida o token a cada mensagem enviada. |
 | 4 - Registro do cliente | `client.main()` gera o ID e o par X25519, monta o registro e chama `send_frame()` em `protocol/framing.py`. |
 | 5 - Handshake do servidor | `server.registration()` usa `create_server_handshake_response()` em `protocol/handshake.py`. |
 | 6 - Validação do handshake | `client.main()` verifica a resposta com `verify_server_handshake_response()` em `protocol/handshake.py` (fingerprint TLS + RSA-PSS). |
 | 7 - Anúncio de peers v2 | `server.registration()` envia anúncios com `create_admin_frame()` de `protocol/admin.py` (versão 2, com e-mail assinado); `client.apply_admin_frame()` valida com `verify_admin_frame()`. |
 | 8 - Derivação das chaves E2E | `client.add_peer()` usa `derive_e2e_keys()` em `protocol/crypto.py`. |
-| 9 - Envio de mensagem | `client.send_chat_message()` chama `encrypt_e2e_message()` e depois `send_frame()`. |
+| 9 - Envio de mensagem autenticada + E2E | `client.send_chat_message()` cifra com `encrypt_e2e_message()`, empacota com o `id_token` em `encode_authenticated_message()` (`WUM1`) e envia; o servidor valida o token em `verify_message_authorization()` antes de encaminhar o `e2e_frame`. |
 | 10 - Recepção de mensagem | `client.receive_messages()` chama `validate_and_decrypt_frame()` em `protocol/crypto.py`. |
 
 
@@ -109,6 +109,7 @@ O wire format segue o padrão de frames do projeto (prefixo de 4 bytes big-endia
 AUTH      (C → S): Pre(4B) || token_len(4B) || id_token (UTF-8) || nonce (43B ASCII)
 AUTH_OK   (S → C): Pre(4B) || 0x01 || email_len(4B) || email (UTF-8)
 AUTH_FAIL (S → C): Pre(4B) || 0x00 || reason_len(4B) || reason (UTF-8)
+MSG_AUTH  (C → S): Pre(4B) || "WUM1"(4B) || token_len(4B) || id_token (UTF-8) || frame_len(4B) || e2e_frame
 ```
 
 Ao receber o AUTH, o servidor executa `authenticate_connection()`:
@@ -116,13 +117,24 @@ Ao receber o AUTH, o servidor executa `authenticate_connection()`:
 1. **Valida o ID Token** com `validate_id_token()`:
    - **Estrutura:** três segmentos, e o algoritmo do header precisa ser **RS256** (qualquer outro é rejeitado);
    - **Assinatura:** verificada com a chave pública do Google obtida das **JWKS**, selecionada pela `kid` do header;
-   -
+   - **Claims obrigatórios:** confere `exp`, `iat` (rejeita futuro além do leeway de 60s e tokens com idade superior a 1h), `aud == GOOGLE_CLIENT_ID`, `iss` oficial do Google, `nonce` da sessão e `email_verified is True`.
 2. **Aplica as políticas** com `authorize_user()`:
    - `ALLOWED_EMAIL_DOMAINS` — só aceita domínios autorizados;
    - `BLOCKED_GOOGLE_SUBS` — bloqueia usuários específicos pelo `sub`;
    - `MAX_SESSIONS_PER_USER` — limita conexões simultâneas do mesmo usuário Google.
-3. **Associa a identidade à sessão:** `(google_sub, email)` será gravado junto do `client_id` na tabela `sessions` 
+3. **Associa a identidade à sessão:** `(google_sub, email, nonce)` é gravado junto do `client_id` na tabela `sessions`.
 4. **Responde:** `AUTH_OK` com o e-mail verificado.
+
+### Verificação contínua por mensagem enviada
+
+Além do handshake inicial (`AWAIT_AUTH`), o token OIDC também é **enviado e verificado pelo servidor em cada mensagem de chat** (`MSG_AUTH`):
+
+- No envio, o cliente encapsula o frame E2E cifrado com o seu `id_token` (`encode_authenticated_message()`).
+- No relay (`server.handle_client()`), antes de encaminhar qualquer mensagem ao destinatário, o servidor executa `verify_message_authorization()`:
+  - revalida assinatura RS256 (JWKS em cache local), expiração (`exp` / `iat`), `aud`, `iss`, `nonce` e `email_verified`;
+  - confere que o `sub` do token pertence exatamente ao usuário dono daquela sessão e reaplica bloqueio/domínio;
+  - somente se aprovado, extrai o `e2e_frame` intacto e o repassa ao destinatário (`send_frame()`).
+- Mensagens enviadas sem envelope `WUM1`, com token adulterado, de outro usuário ou com token expirado são bloqueadas imediatamente (`AUTH_FAIL` + encerramento da conexão) e nunca chegam ao destinatário.
 
 ### Conceito: JWKS
 
@@ -302,15 +314,15 @@ Assim:
 
 ![](/public/diagramaChaves.png)
 
-## FASE 9: Cifragem E2E com AES-128-GCM
+## FASE 9: Cifragem E2E com AES-128-GCM e envio autenticado
 
-Com as chaves key_send e key_recv em mãos, o cliente A escreve para B (fase herdada **inalterada** do TP3):
+Com as chaves `key_send` e `key_recv` em mãos, o cliente A escreve para B (criptografia E2E herdada **inalterada** do TP3):
 
 1. **Constrói o nonce:** `nonce = IV_base_send(4B) || seq_send(8B, big-endian)`. O contador embutido garante **nonce nunca repetido**.
 2. **Constrói os dados associados AAD:** `sender_id(16B) || recipient_id(16B) || seq_send(8B)`.
-3. **Cifra:** `AESGCM(key_send).encrypt(nonce, plaintext, aad)` → ciphertext com a **tag de 16 B** anexada.
-4. **Envia o frame E2E** ao servidor, endereçado a `id_b`. O servidor **repassa intacto**: lê apenas o
-   `recipient_id` para rotear o frame — não pode ler (não tem a chave) nem adulterar (a tag pega na FASE 10).
+3. **Cifra:** `AESGCM(key_send).encrypt(nonce, plaintext, aad)` → ciphertext com a **tag de 16 B** anexada, formando o `e2e_frame`.
+4. **Encapsula com o token OIDC:** `encode_authenticated_message(id_token, e2e_frame)` gera o envelope `WUM1 || token_len(4B) || id_token || frame_len(4B) || e2e_frame`.
+5. **Envia ao servidor:** o servidor valida o `id_token` em `verify_message_authorization()` (assinatura JWKS, validade, `sub` da sessão), descarta o envelope e **repassa apenas o `e2e_frame` intacto** para `id_b` — continua sem conseguir ler (não tem a chave E2E) nem adulterar (a tag pega na FASE 10).
 
 ### Conceito: AES-GCM e AEAD
 

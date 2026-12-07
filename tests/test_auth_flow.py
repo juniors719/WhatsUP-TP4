@@ -1,4 +1,4 @@
-"""Teste integrado ponta a ponta (offline): OAuth/PKCE simulado + TLS 1.3 + AUTH + E2E."""
+"""Teste integrado ponta a ponta (offline): OAuth/PKCE simulado + TLS 1.3 + AUTH (sessão e mensagem) + E2E."""
 
 from __future__ import annotations
 
@@ -22,10 +22,18 @@ import server
 from config import Config
 from protocol.admin import verify_admin_frame
 from protocol.auth import run_login
-from protocol.auth_frames import decode_auth_result, encode_auth, recv_auth_frame, send_auth_frame
+from protocol.auth_frames import (
+    decode_auth_result,
+    encode_auth,
+    encode_authenticated_message,
+    recv_auth_frame,
+    send_auth_frame,
+    send_authenticated_message_frame,
+)
 from protocol.constants import (
     AUTH_FAIL_BAD_SIGNATURE,
     AUTH_FAIL_DOMAIN_NOT_ALLOWED,
+    AUTH_FAIL_EXPIRED_TOKEN,
     AUTH_FAIL_MALFORMED,
     AUTH_FAIL_SESSION_LIMIT,
 )
@@ -33,11 +41,10 @@ from protocol.crypto import derive_e2e_keys, encrypt_e2e_message, validate_and_d
 from protocol.framing import recv_frame, send_frame
 from protocol.handshake import verify_server_handshake_response
 from protocol.keys import generate_key_pair, serialize_public_key
-from protocol.tls import server_context
+from protocol.tls import load_server_identity, server_context
 from tests.test_auth_client import MockTokenServer
 from tests.test_jwt_validation import FakeJWKS
 from tests.test_tls import generate_test_tls_pki
-from tools.generate_certificate import generate_server_credentials
 
 FLOW_AUD = "flow-test-app.apps.googleusercontent.com"
 
@@ -48,8 +55,8 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
         cls.temp_dir = tempfile.TemporaryDirectory()
         base = Path(cls.temp_dir.name)
         cls.tls_cert_dir, cls.ca_path = generate_test_tls_pki(base, hostname="localhost")
-        cls.rsa_priv, cls.rsa_cert_bytes = generate_server_credentials(base / "rsa")
-        cls.pinned_cert_path = str(base / "rsa" / "server.crt")
+        cls.rsa_priv, cls.rsa_cert_bytes = load_server_identity(cls.tls_cert_dir)
+        cls.pinned_cert_path = str(cls.tls_cert_dir / "fullchain.pem")
 
         cls.oidc_priv = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         cls.oidc_jwks = FakeJWKS({"flow-k1": cls.oidc_priv.public_key()})
@@ -58,7 +65,15 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
     def tearDownClass(cls):
         cls.temp_dir.cleanup()
 
-    def _mint_id_token(self, nonce: str, *, sub: str, email: str) -> str:
+    def _mint_id_token(
+        self,
+        nonce: str,
+        *,
+        sub: str,
+        email: str,
+        iat_offset: int = -5,
+        exp_offset: int = 3600,
+    ) -> str:
         now = int(time.time())
         return jwt.encode(
             {
@@ -69,8 +84,8 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                 "email_verified": True,
                 "name": email.split("@", 1)[0].title(),
                 "nonce": nonce,
-                "iat": now - 5,
-                "exp": now + 3600,
+                "iat": now + iat_offset,
+                "exp": now + exp_offset,
             },
             self.oidc_priv,
             algorithm="RS256",
@@ -145,7 +160,9 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                     r_a, w_a = await client.connect_tls(
                         "localhost", port, host="127.0.0.1", cafile=str(self.ca_path)
                     )
-                    self.assertEqual(w_a.get_extra_info("ssl_object").version(), "TLSv1.3")
+                    tls_a = w_a.get_extra_info("ssl_object")
+                    self.assertEqual(tls_a.version(), "TLSv1.3")
+                    cert_a = tls_a.getpeercert(binary_form=True)
                     email_a = await client.authenticate_with_server(
                         r_a, w_a, auth_a["id_token"], auth_a["nonce"]
                     )
@@ -156,7 +173,7 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                     pk_a_bytes = serialize_public_key(pk_a)
                     await send_frame(w_a, id_a + pk_a_bytes)
                     hs_a = await recv_frame(r_a)
-                    verify_server_handshake_response(hs_a, self.pinned_cert_path, pk_a_bytes, id_a)
+                    verify_server_handshake_response(hs_a, cert_a, pk_a_bytes, id_a)
                     num_peers_a = int.from_bytes(await recv_frame(r_a), "big")
                     self.assertEqual(num_peers_a, 0)
 
@@ -164,6 +181,8 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                     r_b, w_b = await client.connect_tls(
                         "localhost", port, host="127.0.0.1", cafile=str(self.ca_path)
                     )
+                    tls_b = w_b.get_extra_info("ssl_object")
+                    cert_b = tls_b.getpeercert(binary_form=True)
                     email_b = await client.authenticate_with_server(
                         r_b, w_b, auth_b["id_token"], auth_b["nonce"]
                     )
@@ -174,16 +193,16 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                     pk_b_bytes = serialize_public_key(pk_b)
                     await send_frame(w_b, id_b + pk_b_bytes)
                     hs_b = await recv_frame(r_b)
-                    verify_server_handshake_response(hs_b, self.pinned_cert_path, pk_b_bytes, id_b)
+                    verify_server_handshake_response(hs_b, cert_b, pk_b_bytes, id_b)
                     num_peers_b = int.from_bytes(await recv_frame(r_b), "big")
                     self.assertEqual(num_peers_b, 1)
 
                     # Ambos recebem anúncios assinados v2 com e-mail
                     ann_for_b = verify_admin_frame(
-                        await recv_frame(r_b), self.pinned_cert_path, id_b, None
+                        await recv_frame(r_b), cert_b, id_b, None
                     )
                     ann_for_a = verify_admin_frame(
-                        await recv_frame(r_a), self.pinned_cert_path, id_a, None
+                        await recv_frame(r_a), cert_a, id_a, None
                     )
                     self.assertEqual(ann_for_b.email, "alice@example.com")
                     self.assertEqual(ann_for_a.email, "bob@example.com")
@@ -206,17 +225,21 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                     peers_b = {id_a_str: {"key_recv": k_recv_b, "seq_recv": -1, "IV_base_recv": None}}
                     peers_a = {id_b_str: {"key_recv": k_recv_a, "seq_recv": -1, "IV_base_recv": None}}
 
-                    # Mensagem A -> B via relay TLS
+                    # Mensagem A -> B com ID Token no envelope (servidor valida token e encaminha E2E puro)
                     e2e_a2b, _ = encrypt_e2e_message(id_a, id_b, b"Ola Bob via TLS 1.3 + E2E!", k_send_a, iv_a, 0)
-                    await send_frame(w_a, e2e_a2b)
+                    await send_authenticated_message_frame(
+                        w_a, encode_authenticated_message(auth_a["id_token"], e2e_a2b)
+                    )
                     relayed_to_b = await recv_frame(r_b)
                     sender_str, pt_b = validate_and_decrypt_frame(relayed_to_b, id_b, peers_b)
                     self.assertEqual(sender_str, id_a_str)
                     self.assertEqual(pt_b, b"Ola Bob via TLS 1.3 + E2E!")
 
-                    # Mensagem B -> A via relay TLS
+                    # Mensagem B -> A com ID Token no envelope
                     e2e_b2a, _ = encrypt_e2e_message(id_b, id_a, b"Oi Alice, confirmado!", k_send_b, iv_b, 0)
-                    await send_frame(w_b, e2e_b2a)
+                    await send_authenticated_message_frame(
+                        w_b, encode_authenticated_message(auth_b["id_token"], e2e_b2a)
+                    )
                     relayed_to_a = await recv_frame(r_a)
                     sender_str_a, pt_a = validate_and_decrypt_frame(relayed_to_a, id_a, peers_a)
                     self.assertEqual(sender_str_a, id_b_str)
@@ -313,6 +336,18 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                     with self.assertRaises(client.ServerAuthRejectedError) as rej:
                         await client.authenticate_with_server(r5, w5, tok5, nonce5)
                     self.assertEqual(rej.exception.reason, AUTH_FAIL_SESSION_LIMIT)
+
+                    # 5) Na sessão já conectada (r4/w4), enviar mensagem com token expirado é rejeitado
+                    expired_tok = self._mint_id_token(
+                        nonce4, sub="sub-dup", email="aluno@ufc.br", iat_offset=-7200, exp_offset=-120
+                    )
+                    e2e_dummy = b"\x01" * 12 + cid4 + uuid.uuid4().bytes + (0).to_bytes(8, "big") + b"\xFF" * 20
+                    await send_authenticated_message_frame(
+                        w4, encode_authenticated_message(expired_tok, e2e_dummy)
+                    )
+                    ok_msg, reason_msg = decode_auth_result(await recv_auth_frame(r4))
+                    self.assertFalse(ok_msg)
+                    self.assertEqual(reason_msg, AUTH_FAIL_EXPIRED_TOKEN)
 
                     w4.close()
                     w5.close()
