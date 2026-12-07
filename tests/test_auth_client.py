@@ -24,6 +24,7 @@ from protocol.auth import (
     extract_unverified_claims,
     fetch_userinfo,
     generate_pkce,
+    refresh_access_token,
     run_login,
 )
 from protocol.constants import AUTH_NONCE_LENGTH
@@ -132,7 +133,8 @@ class TestOAuthClient(unittest.TestCase):
         self.assertEqual(params["nonce"], ["nn-1"])
         self.assertEqual(params["code_challenge"], ["chal-abc"])
         self.assertEqual(params["code_challenge_method"], ["S256"])
-        self.assertEqual(params["prompt"], ["select_account"])
+        self.assertEqual(params["access_type"], ["offline"])
+        self.assertEqual(params["prompt"], ["select_account consent"])
 
     def test_loopback_callback_server_validates_state_and_serves_html(self):
         with LoopbackCallbackServer(expected_state="estado-correto") as srv:
@@ -207,6 +209,7 @@ class TestOAuthClient(unittest.TestCase):
             )
             return 200, {
                 "access_token": "ya29.mock-access-bob",
+                "refresh_token": "1//mock-refresh-bob",
                 "id_token": id_token,
                 "token_type": "Bearer",
                 "expires_in": 3600,
@@ -222,12 +225,56 @@ class TestOAuthClient(unittest.TestCase):
                 userinfo_endpoint=mock_google.userinfo_url,
             )
             self.assertEqual(auth["access_token"], "ya29.mock-access-bob")
+            self.assertEqual(auth["refresh_token"], "1//mock-refresh-bob")
             self.assertEqual(auth["email"], "bob@example.com")
             self.assertEqual(auth["google_sub"], "sub-999")
             self.assertEqual(auth["nonce"], captured_nonce["nonce"])
             self.assertEqual(mock_google.received_forms[0]["code"], "auth-code-99")
             self.assertEqual(mock_google.received_forms[0]["grant_type"], "authorization_code")
             self.assertEqual(mock_google.userinfo_auth_headers, ["Bearer ya29.mock-access-bob"])
+
+    def test_refresh_access_token_generates_new_tokens_and_rejects_errors(self):
+        now = int(time.time())
+        refreshed_id = jwt.encode(
+            {
+                "iss": "https://accounts.google.com",
+                "aud": "cid-demo",
+                "sub": "sub-999",
+                "email": "bob@example.com",
+                "email_verified": True,
+                "iat": now,
+                "exp": now + 3600,
+            },
+            self.priv_key,
+            algorithm="RS256",
+            headers={"kid": "k1"},
+        )
+
+        def refresh_handler(form: dict[str, str]):
+            if form.get("grant_type") != "refresh_token" or form.get("refresh_token") != "1//valid":
+                return 400, {"error": "invalid_grant"}
+            return 200, {
+                "access_token": "ya29.novo-access-token",
+                "id_token": refreshed_id,
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            }
+
+        with MockTokenServer(refresh_handler) as srv:
+            out = refresh_access_token(
+                "1//valid",
+                "cid-demo",
+                "secret-demo",
+                token_endpoint=srv.url,
+            )
+            self.assertEqual(out["access_token"], "ya29.novo-access-token")
+            self.assertEqual(out["id_token"], refreshed_id)
+            self.assertEqual(out["refresh_token"], "1//valid")
+            self.assertEqual(srv.received_forms[0]["grant_type"], "refresh_token")
+
+            with self.assertRaises(LoginError) as err:
+                refresh_access_token("1//revoked", "cid-demo", "secret-demo", token_endpoint=srv.url)
+            self.assertEqual(err.exception.reason, "invalid_grant")
 
     def test_extract_unverified_claims_rejects_nonce_mismatch_and_exchange_errors(self):
         now = int(time.time())

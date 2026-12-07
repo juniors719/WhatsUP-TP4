@@ -106,16 +106,27 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
 
             threading.Thread(target=callback_request, daemon=True).start()
 
-        def token_handler(_form: dict[str, str]):
+        def token_handler(form: dict[str, str]):
+            if form.get("grant_type") == "refresh_token":
+                return 200, {
+                    "access_token": f"ya29.refreshed-{sub}",
+                    "id_token": self._mint_id_token(captured["nonce"], sub=sub, email=email),
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                }
             return 200, {
                 "access_token": f"ya29.flow-{sub}",
+                "refresh_token": f"1//flow-refresh-{sub}",
                 "id_token": self._mint_id_token(captured["nonce"], sub=sub, email=email),
                 "token_type": "Bearer",
                 "expires_in": 3600,
             }
 
         def userinfo_handler(auth_header: str):
-            if auth_header != f"Bearer ya29.flow-{sub}":
+            if auth_header not in (
+                f"Bearer ya29.flow-{sub}",
+                f"Bearer ya29.refreshed-{sub}",
+            ):
                 return 401, {"error": "invalid_token"}
             return 200, {"sub": sub, "email": email, "email_verified": True}
 
@@ -133,10 +144,17 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
         auth_a = self._simulate_oauth_login("sub-alice", "alice@example.com")
         auth_b = self._simulate_oauth_login("sub-bob", "bob@example.com")
         self.assertEqual(auth_a["access_token"], "ya29.flow-sub-alice")
+        self.assertEqual(auth_a["refresh_token"], "1//flow-refresh-sub-alice")
         self.assertEqual(auth_b["access_token"], "ya29.flow-sub-bob")
+        self.assertEqual(auth_b["refresh_token"], "1//flow-refresh-sub-bob")
 
         access_profiles = {
             "ya29.flow-sub-alice": {
+                "sub": "sub-alice",
+                "email": "alice@example.com",
+                "email_verified": True,
+            },
+            "ya29.refreshed-sub-alice": {
                 "sub": "sub-alice",
                 "email": "alice@example.com",
                 "email_verified": True,
@@ -279,6 +297,47 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                     sender_str_a, pt_a = validate_and_decrypt_frame(relayed_to_a, id_a, peers_a)
                     self.assertEqual(sender_str_a, id_b_str)
                     self.assertEqual(pt_a, b"Oi Alice, confirmado!")
+
+                    # Cliente A renova via refresh_token -> gera novo access_token -> servidor confirma AUTH_OK -> envia nova msg
+                    def refresh_token_handler(form: dict[str, str]):
+                        self.assertEqual(form.get("grant_type"), "refresh_token")
+                        self.assertEqual(form.get("refresh_token"), auth_a["refresh_token"])
+                        return 200, {
+                            "access_token": "ya29.refreshed-sub-alice",
+                            "id_token": self._mint_id_token("", sub="sub-alice", email="alice@example.com"),
+                            "token_type": "Bearer",
+                            "expires_in": 3600,
+                        }
+
+                    with (
+                        MockTokenServer(
+                            refresh_token_handler,
+                            userinfo_handler_fn=lambda h: (200, access_profiles["ya29.refreshed-sub-alice"])
+                            if h == "Bearer ya29.refreshed-sub-alice"
+                            else (401, {"error": "invalid_token"}),
+                        ) as refresh_srv,
+                        patch.dict(client.auth, auth_a, clear=True),
+                    ):
+                        renewed = await client.refresh_session_tokens(
+                            runtime_cfg,
+                            writer=w_a,
+                            token_endpoint=refresh_srv.url,
+                            userinfo_endpoint=refresh_srv.userinfo_url,
+                        )
+                        self.assertEqual(renewed["access_token"], "ya29.refreshed-sub-alice")
+                        ok_ref, email_ref = decode_auth_result(await recv_auth_frame(r_a))
+                        self.assertTrue(ok_ref)
+                        self.assertEqual(email_ref, "alice@example.com")
+
+                        e2e_a2b_2, _ = encrypt_e2e_message(
+                            id_a, id_b, b"Mensagem apos refresh_token!", k_send_a, iv_a, 1
+                        )
+                        await send_authenticated_message_frame(
+                            w_a, encode_authenticated_message(renewed["id_token"], e2e_a2b_2)
+                        )
+                        relayed_to_b_2 = await recv_frame(r_b)
+                        _, pt_b_2 = validate_and_decrypt_frame(relayed_to_b_2, id_b, peers_b)
+                        self.assertEqual(pt_b_2, b"Mensagem apos refresh_token!")
 
                     w_a.close()
                     w_b.close()

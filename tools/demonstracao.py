@@ -23,6 +23,7 @@ from protocol.auth_frames import (
     decode_auth_result,
     encode_auth,
     encode_authenticated_message,
+    encode_token_refresh,
     recv_auth_frame,
     send_auth_frame,
     send_authenticated_message_frame,
@@ -291,6 +292,7 @@ async def run_demo() -> None:
         )
         demo_access_profiles = {
             "ya29.demo-alice": {"sub": "demo-sub-a", "email": "alice@demo.invalid", "email_verified": True},
+            "ya29.demo-alice-refreshed": {"sub": "demo-sub-a", "email": "alice@demo.invalid", "email_verified": True},
             "ya29.demo-bob": {"sub": "demo-sub-b", "email": "bob@demo.invalid", "email_verified": True},
             "ya29.demo-charlie": {"sub": "demo-sub-msg", "email": "charlie@demo.invalid", "email_verified": True},
         }
@@ -487,6 +489,21 @@ async def run_demo() -> None:
                 )
                 assert plaintext.decode("utf-8") == DEMO_MESSAGE
                 print(f"  Destinatario B decifrou seq={sequence}: {plaintext.decode('utf-8')}")
+
+                # Simula renovacao via refresh_token gerando novo access_token e novo id_token
+                refreshed_token_a = create_demo_id_token(
+                    oidc_private_key,
+                    nonce_a,
+                    "demo-sub-a",
+                    "alice@demo.invalid",
+                )
+                await send_auth_frame(
+                    writer_a,
+                    encode_token_refresh("ya29.demo-alice-refreshed", refreshed_token_a),
+                )
+                ok_ref, email_ref = decode_auth_result(await recv_auth_frame(reader_a))
+                assert ok_ref and email_ref == "alice@demo.invalid"
+                print("  Renovacao via refresh_token OK: novo access_token validado pelo servidor.")
 
                 print("\n[3/4] TLS protege os dados da aplicacao contra observacao na rede")
                 # Fecha os clientes autenticados para esvaziar os relays de captura.

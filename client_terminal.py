@@ -33,6 +33,7 @@ async def terminal_chat(
         Awaitable[None],
     ],
     user_email: str = "",
+    refresh_tokens: Callable[[asyncio.StreamWriter], Awaitable[str]] | None = None,
 ) -> None:
     """Executa a interface de chat no terminal."""
     locale.setlocale(locale.LC_ALL, "")
@@ -112,6 +113,11 @@ async def terminal_chat(
                         active_peer = None
                     elif command in ("/sair", "/quit"):
                         return
+                    elif command == "/refresh" and refresh_tokens is not None:
+                        try:
+                            notice = await refresh_tokens(writer)
+                        except Exception as error:
+                            notice = f"Falha ao renovar token: {error}"
                     elif message:
                         try:
                             await send_message(
@@ -182,7 +188,7 @@ def _draw_terminal(
         _add_line(
             screen,
             1,
-            f"Conversa com {active_label} | Esc voltar | /sair encerrar",
+            f"Conversa com {active_label} | Esc voltar | /refresh renovar | /sair sair",
             width,
         )
         _add_line(screen, 2, "-" * (width - 1), width)

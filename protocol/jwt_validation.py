@@ -69,6 +69,7 @@ def validate_id_token(
     max_token_age: int = MAX_TOKEN_AGE_SECONDS,
     leeway: int = JWT_LEEWAY_SECONDS,
     now: float | None = None,
+    require_nonce: bool = True,
 ) -> dict[str, Any]:
   
     if not expected_audience:
@@ -141,7 +142,10 @@ def validate_id_token(
     if current_ts - iat > max_token_age + leeway:
         raise AuthError(AUTH_FAIL_EXPIRED_TOKEN, "ID Token antigo demais (iat)")
 
-    if not expected_nonce or claims.get("nonce") != expected_nonce:
+    if require_nonce:
+        if not expected_nonce or claims.get("nonce") != expected_nonce:
+            raise AuthError(AUTH_FAIL_NONCE_MISMATCH, "Nonce do ID Token não confere")
+    elif claims.get("nonce") and expected_nonce and claims.get("nonce") != expected_nonce:
         raise AuthError(AUTH_FAIL_NONCE_MISMATCH, "Nonce do ID Token não confere")
 
     if claims.get("email_verified") is not True:

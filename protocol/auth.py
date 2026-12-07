@@ -139,7 +139,8 @@ def build_auth_url(
         "nonce": nonce,
         "code_challenge": challenge,
         "code_challenge_method": "S256",
-        "prompt": "select_account",
+        "access_type": "offline",
+        "prompt": "select_account consent",
     }
     return f"{auth_endpoint}?{urllib.parse.urlencode(params)}"
 
@@ -309,11 +310,101 @@ def exchange_code_for_token(
     if not isinstance(id_token, str) or not id_token:
         raise LoginError("missing_id_token", "Resposta do provedor OIDC não contém id_token.")
 
+    raw_refresh = body.get("refresh_token", "")
+    refresh_token = raw_refresh if isinstance(raw_refresh, str) else ""
+
+    raw_expires = body.get("expires_in", 3600)
+    try:
+        expires_in = int(raw_expires)
+    except (TypeError, ValueError):
+        expires_in = 3600
+
     return {
         "access_token": access_token,
         "id_token": id_token,
+        "refresh_token": refresh_token,
         "token_type": str(body.get("token_type", "Bearer")),
-        "expires_in": body.get("expires_in"),
+        "expires_in": expires_in,
+    }
+
+
+def refresh_access_token(
+    refresh_token: str,
+    client_id: str,
+    client_secret: str,
+    *,
+    token_endpoint: str = GOOGLE_TOKEN_ENDPOINT,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Usa o refresh_token OAuth 2.0 para gerar um novo access_token (e novo id_token se emitido)."""
+    if not isinstance(refresh_token, str) or not refresh_token:
+        raise LoginError("missing_refresh_token", "refresh_token ausente para renovação.")
+    if not client_id or not client_secret:
+        raise LoginError(
+            "missing_credentials",
+            "GOOGLE_CLIENT_ID e GOOGLE_CLIENT_SECRET são necessários para renovar o token.",
+        )
+
+    try:
+        response = requests.post(
+            token_endpoint,
+            data={
+                "refresh_token": refresh_token,
+                "client_id": client_id,
+                "client_secret": client_secret,
+                "grant_type": "refresh_token",
+            },
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        raise LoginError(
+            "token_refresh_network_error",
+            f"Falha de rede ao renovar access_token via refresh_token: {exc}",
+        ) from exc
+
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise LoginError(
+            "invalid_token_response",
+            f"Resposta inválida ao renovar token (HTTP {response.status_code}).",
+        ) from exc
+
+    if response.status_code != 200:
+        err_code = str(body.get("error", "token_refresh_failed"))
+        err_desc = str(body.get("error_description", ""))
+        detail = f"{err_code}: {err_desc}" if err_desc else err_code
+        raise LoginError(err_code, f"Falha na renovação via refresh_token ({detail}).")
+
+    new_access_token = body.get("access_token")
+    if not isinstance(new_access_token, str) or not new_access_token:
+        raise LoginError(
+            "missing_access_token",
+            "Resposta de refresh_token não contém novo access_token.",
+        )
+
+    raw_id_token = body.get("id_token", "")
+    new_id_token = raw_id_token if isinstance(raw_id_token, str) else ""
+
+    raw_rotated_refresh = body.get("refresh_token", "")
+    next_refresh = (
+        raw_rotated_refresh
+        if isinstance(raw_rotated_refresh, str) and raw_rotated_refresh
+        else refresh_token
+    )
+
+    raw_expires = body.get("expires_in", 3600)
+    try:
+        expires_in = int(raw_expires)
+    except (TypeError, ValueError):
+        expires_in = 3600
+
+    return {
+        "access_token": new_access_token,
+        "id_token": new_id_token,
+        "refresh_token": next_refresh,
+        "token_type": str(body.get("token_type", "Bearer")),
+        "expires_in": expires_in,
     }
 
 
@@ -449,9 +540,11 @@ def run_login(
 
     return {
         "access_token": access_token,
+        "refresh_token": str(tokens.get("refresh_token", "")),
         "id_token": id_token,
         "email": email,
         "google_sub": google_sub,
         "name": name,
         "nonce": nonce,
+        "expires_in": str(tokens.get("expires_in", 3600)),
     }

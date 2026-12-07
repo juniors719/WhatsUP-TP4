@@ -5,6 +5,7 @@ Wire format (prefixado por 4 bytes big-endian com o tamanho do payload):
 - AUTH_OK   (S -> C): status(1B=0x01) || email_len(4B) || email(UTF-8)
 - AUTH_FAIL (S -> C): status(1B=0x00) || reason_len(4B) || reason(UTF-8)
 - MSG_AUTH  (C -> S): b"WUM1"(4B) || token_len(4B) || id_token(UTF-8) || frame_len(4B) || e2e_frame
+- REFRESH   (C -> S): b"WUR1"(4B) || access_len(4B) || access_token(UTF-8) || id_len(4B) || id_token(UTF-8)
 """
 
 from __future__ import annotations
@@ -21,6 +22,7 @@ from protocol.constants import (
     MAX_FRAME_SIZE,
     MIN_E2E_FRAME_SIZE,
     MSG_AUTH_MAGIC,
+    MSG_REFRESH_MAGIC,
 )
 
 
@@ -209,6 +211,59 @@ def decode_authenticated_message(payload: bytes) -> tuple[str, bytes]:
         raise ValueError("id_token UTF-8 inválido no envelope de mensagem") from exc
 
     return id_token, payload[offset:]
+
+
+def encode_token_refresh(access_token: str, id_token: str = "") -> bytes:
+    """Serializa um frame WUR1 para enviar tokens renovados via refresh_token ao servidor."""
+    if not isinstance(access_token, str) or not access_token:
+        raise ValueError("access_token deve ser uma string não vazia")
+    if not isinstance(id_token, str):
+        raise ValueError("id_token deve ser uma string")
+
+    access_bytes = access_token.encode("utf-8")
+    id_bytes = id_token.encode("utf-8")
+    payload = (
+        MSG_REFRESH_MAGIC
+        + len(access_bytes).to_bytes(4, "big")
+        + access_bytes
+        + len(id_bytes).to_bytes(4, "big")
+        + id_bytes
+    )
+    if len(payload) > MAX_AUTH_PAYLOAD:
+        raise ValueError(f"Frame WUR1 excede o limite de {MAX_AUTH_PAYLOAD} bytes")
+    return payload
+
+
+def decode_token_refresh(payload: bytes) -> tuple[str, str]:
+    """Decodifica um frame WUR1 retornando (new_access_token, new_id_token)."""
+    if len(payload) > MAX_AUTH_PAYLOAD:
+        raise ValueError(f"Frame WUR1 excede o limite de {MAX_AUTH_PAYLOAD} bytes")
+    min_len = len(MSG_REFRESH_MAGIC) + 4 + 1 + 4
+    if len(payload) < min_len or not payload.startswith(MSG_REFRESH_MAGIC):
+        raise ValueError("Frame WUR1 inválido ou muito curto")
+
+    offset = len(MSG_REFRESH_MAGIC)
+    access_len = int.from_bytes(payload[offset : offset + 4], "big")
+    offset += 4
+    if access_len == 0 or len(payload) < offset + access_len + 4:
+        raise ValueError("Tamanho de access_token inválido no frame WUR1")
+
+    access_bytes = payload[offset : offset + access_len]
+    offset += access_len
+
+    id_len = int.from_bytes(payload[offset : offset + 4], "big")
+    offset += 4
+    if len(payload) != offset + id_len:
+        raise ValueError("Comprimento do frame WUR1 inconsistente")
+
+    id_bytes = payload[offset:]
+    try:
+        access_token = access_bytes.decode("utf-8")
+        id_token = id_bytes.decode("utf-8") if id_bytes else ""
+    except UnicodeDecodeError as exc:
+        raise ValueError("Codificação UTF-8 inválida no frame WUR1") from exc
+
+    return access_token, id_token
 
 
 async def send_auth_frame(writer: asyncio.StreamWriter, payload: bytes) -> None:

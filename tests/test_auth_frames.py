@@ -11,10 +11,12 @@ from protocol.auth_frames import (
     decode_auth_bundle,
     decode_auth_result,
     decode_authenticated_message,
+    decode_token_refresh,
     encode_auth,
     encode_auth_fail,
     encode_auth_ok,
     encode_authenticated_message,
+    encode_token_refresh,
     recv_auth_frame,
     recv_relay_frame,
     send_auth_frame,
@@ -192,6 +194,24 @@ class TestAuthFrames(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             asyncio.run(recv_oversized_relay())
+
+    def test_token_refresh_frame_roundtrip_and_validation(self):
+        frame = encode_token_refresh("ya29.new-access", "new.id.jwt")
+        acc, idt = decode_token_refresh(frame)
+        self.assertEqual(acc, "ya29.new-access")
+        self.assertEqual(idt, "new.id.jwt")
+
+        frame_only_access = encode_token_refresh("ya29.only-access")
+        acc2, idt2 = decode_token_refresh(frame_only_access)
+        self.assertEqual(acc2, "ya29.only-access")
+        self.assertEqual(idt2, "")
+
+        with self.assertRaises(ValueError):
+            encode_token_refresh("")
+        with self.assertRaises(ValueError):
+            decode_token_refresh(frame[:-1])
+        with self.assertRaises(ValueError):
+            decode_token_refresh(b"XXXX\x00\x00\x00\x04test\x00\x00\x00\x00")
 
 
 if __name__ == "__main__":

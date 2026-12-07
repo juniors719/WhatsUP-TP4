@@ -13,7 +13,12 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 import server
 from config import Config
 from protocol.admin import ADMIN_LEAVE, parse_admin_frame
-from protocol.auth_frames import decode_auth_result, encode_auth, encode_authenticated_message
+from protocol.auth_frames import (
+    decode_auth_result,
+    encode_auth,
+    encode_authenticated_message,
+    encode_token_refresh,
+)
 from protocol.constants import (
     AUTH_FAIL_BAD_SIGNATURE,
     AUTH_FAIL_EXPIRED_TOKEN,
@@ -504,6 +509,97 @@ class TestServerRegistration(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, AUTH_FAIL_INVALID_TOKEN)
         self.assertTrue(writer.closed)
+
+    def test_handle_client_accepts_token_refresh_and_relays_subsequent_message(self):
+        recipient_writer = CaptureWriter()
+        recipient_id = uuid.uuid4().bytes
+        recipient_id_str = str(uuid.UUID(bytes=recipient_id))
+        _, recipient_pk = generate_key_pair()
+
+        sender_id = uuid.uuid4().bytes
+        _, sender_pk = generate_key_pair()
+        sender_nonce = secrets.token_urlsafe(32)
+        initial_token = self._mint_token(sender_nonce, sub="sub-bob", email="bob@example.com")
+        sender_auth = encode_auth(initial_token, sender_nonce, access_token="ya29.inicial")
+        sender_reg = sender_id + serialize_public_key(sender_pk)
+
+        # Novo id_token emitido via refresh_token (sem nonce, como ocorre no Google OAuth2)
+        now = int(time.time())
+        refreshed_id_token = jwt.encode(
+            {
+                "iss": "https://accounts.google.com",
+                "aud": TEST_AUD,
+                "sub": "sub-bob",
+                "email": "bob@example.com",
+                "email_verified": True,
+                "iat": now,
+                "exp": now + 3600,
+            },
+            self.oidc_priv_key,
+            algorithm="RS256",
+            headers={"kid": "srv-k1"},
+        )
+        refresh_frame = encode_token_refresh("ya29.renovado", refreshed_id_token)
+        e2e_frame = (
+            b"\x01" * 12
+            + sender_id
+            + recipient_id
+            + (0).to_bytes(8, "big")
+            + b"\xEE" * 24
+        )
+        msg_after_refresh = encode_authenticated_message(refreshed_id_token, e2e_frame)
+
+        seen_access_tokens = []
+
+        def fake_userinfo(acc_tok: str):
+            seen_access_tokens.append(acc_tok)
+            return {"sub": "sub-bob", "email": "bob@example.com", "email_verified": True}
+
+        sender_writer = CaptureWriter()
+        active_sessions = {
+            recipient_id_str: {
+                "writer": recipient_writer,
+                "public_key": recipient_pk,
+                "client_id_bytes": recipient_id,
+                "pk_bytes": serialize_public_key(recipient_pk),
+                "google_sub": "sub-alice",
+                "email": "alice@example.com",
+                "nonce": "n-alice",
+                "seq_send": 0,
+                "seq_recv": -1,
+                "salt": b"A" * 16,
+            }
+        }
+
+        async def run_refresh_and_send():
+            reader = asyncio.StreamReader()
+            reader.feed_data(len(sender_auth).to_bytes(4, "big") + sender_auth)
+            reader.feed_data(len(sender_reg).to_bytes(4, "big") + sender_reg)
+            reader.feed_data(len(refresh_frame).to_bytes(4, "big") + refresh_frame)
+            reader.feed_data(len(msg_after_refresh).to_bytes(4, "big") + msg_after_refresh)
+            reader.feed_eof()
+            with (
+                patch.object(server, "sessions", active_sessions),
+                patch.object(server, "SERVER_PRIV_KEY", self.server_private_key),
+                patch.object(server, "SERVER_CERT_BYTES", self.server_cert_bytes),
+            ):
+                await server.handle_client(
+                    reader,
+                    sender_writer,
+                    runtime_cfg=_make_cfg(),
+                    jwks=self.oidc_jwks,
+                    userinfo_fn=fake_userinfo,
+                )
+
+        asyncio.run(run_refresh_and_send())
+        self.assertEqual(seen_access_tokens, ["ya29.inicial", "ya29.renovado"])
+        # Último frame enviado para Bob foi o AUTH_OK confirmando a renovação
+        ok_refresh, email_refresh = decode_auth_result(sender_writer.frames[-1][4:])
+        self.assertTrue(ok_refresh)
+        self.assertEqual(email_refresh, "bob@example.com")
+        # Alice recebeu JOIN, o frame E2E após refresh e LEAVE
+        self.assertEqual(len(recipient_writer.frames), 3)
+        self.assertEqual(recipient_writer.frames[1][4:], e2e_frame)
 
 
 if __name__ == "__main__":

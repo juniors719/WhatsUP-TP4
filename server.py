@@ -14,6 +14,7 @@ from protocol.admin import (
 from protocol.auth_frames import (
     decode_auth_bundle,
     decode_authenticated_message,
+    decode_token_refresh,
     encode_auth_fail,
     encode_auth_ok,
     recv_auth_frame,
@@ -23,10 +24,12 @@ from protocol.auth_frames import (
 from protocol.constants import (
     AUTH_FAIL_INVALID_TOKEN,
     AUTH_FAIL_MALFORMED,
+    AUTH_FAIL_NONCE_MISMATCH,
     AUTH_FAIL_SESSION_LIMIT,
     AUTH_TIMEOUT_SECONDS,
     CLIENT_ID_SIZE,
     MIN_E2E_FRAME_SIZE,
+    MSG_REFRESH_MAGIC,
     NONCE_SIZE,
     REGISTRATION_FRAME_SIZE,
     X25519_KEY_SIZE,
@@ -156,6 +159,7 @@ async def verify_message_authorization(
         expected_nonce,
         runtime_cfg.google_client_id,
         jwks=jwks,
+        require_nonce=bool(expected_nonce),
     )
     if claims.get("sub") != expected_sub:
         raise AuthError(
@@ -170,6 +174,59 @@ async def verify_message_authorization(
         max_sessions_per_user=runtime_cfg.max_sessions_per_user,
     )
     return claims
+
+
+async def verify_token_refresh(
+    new_access_token: str,
+    new_id_token: str,
+    current_nonce: str,
+    expected_sub: str,
+    runtime_cfg: Config,
+    *,
+    jwks: Any | None = None,
+    userinfo_fn: Any | None = None,
+) -> str:
+    """Valida tokens renovados via refresh_token (novo access_token e opcional novo id_token)."""
+    if userinfo_fn is not None or jwks is None:
+        await asyncio.to_thread(
+            verify_access_token,
+            new_access_token,
+            expected_sub,
+            userinfo_fn=userinfo_fn,
+        )
+
+    next_nonce = current_nonce
+    if new_id_token:
+        claims = await asyncio.to_thread(
+            validate_id_token,
+            new_id_token,
+            current_nonce,
+            runtime_cfg.google_client_id,
+            jwks=jwks,
+            require_nonce=False,
+        )
+        if claims.get("sub") != expected_sub:
+            raise AuthError(
+                AUTH_FAIL_INVALID_TOKEN,
+                "ID Token renovado pertence a outro usuário",
+            )
+        authorize_user(
+            claims,
+            active_user_sessions=0,
+            allowed_domains=runtime_cfg.allowed_email_domains,
+            blocked_subs=runtime_cfg.blocked_google_subs,
+            max_sessions_per_user=runtime_cfg.max_sessions_per_user,
+        )
+        refreshed_nonce = claims.get("nonce")
+        if refreshed_nonce:
+            if current_nonce and refreshed_nonce != current_nonce:
+                raise AuthError(AUTH_FAIL_NONCE_MISMATCH, "Nonce divergente na renovação")
+            next_nonce = str(refreshed_nonce)
+        else:
+            # Em fluxos grant_type=refresh_token, o Google emite novo id_token sem nonce.
+            next_nonce = ""
+
+    return next_nonce
 
 
 # ---------------------------------------------------------------------------------
@@ -211,9 +268,48 @@ async def handle_client(
         )
 
         # Depois do registro, exige o ID Token OIDC válido em cada mensagem enviada
-        # antes de encaminhar apenas o frame E2E (sem decifrar o conteúdo).
+        # (ou aceita renovação explícita via refresh_token com WUR1).
         while True:
             payload = await recv_relay_frame(reader)
+
+            if payload.startswith(MSG_REFRESH_MAGIC):
+                try:
+                    new_access_token, new_id_token = decode_token_refresh(payload)
+                except ValueError:
+                    print(
+                        f"[AUTH/REFRESH] Frame WUR1 malformado de "
+                        f"{user_email or client_id_str or peername}"
+                    )
+                    await send_auth_frame(writer, encode_auth_fail(AUTH_FAIL_MALFORMED))
+                    raise AuthError(AUTH_FAIL_MALFORMED, "Frame de renovação malformado")
+
+                try:
+                    session_nonce = await verify_token_refresh(
+                        new_access_token,
+                        new_id_token,
+                        session_nonce,
+                        google_sub,
+                        active_cfg,
+                        jwks=jwks,
+                        userinfo_fn=userinfo_fn,
+                    )
+                except AuthError as err:
+                    print(
+                        f"[AUTH/REFRESH] Renovação rejeitada para "
+                        f"sub={google_sub}, email={user_email}: {err.reason}"
+                    )
+                    await send_auth_frame(writer, encode_auth_fail(err.reason))
+                    raise
+
+                async with sessions_lock:
+                    if client_id_str in sessions:
+                        sessions[client_id_str]["nonce"] = session_nonce
+                await send_auth_frame(writer, encode_auth_ok(user_email))
+                print(
+                    f"[AUTH/REFRESH] Novo access_token validado para "
+                    f"sub={google_sub}, email={user_email}"
+                )
+                continue
 
             try:
                 msg_token, e2e_frame = decode_authenticated_message(payload)

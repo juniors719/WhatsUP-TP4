@@ -1,6 +1,7 @@
 import asyncio
 import socket
 import ssl
+import time
 import uuid
 from typing import TypedDict
 from uuid import UUID
@@ -19,11 +20,19 @@ from protocol.admin import (
     ADMIN_MAGIC,
     verify_admin_frame,
 )
-from protocol.auth import LoginError, run_login
+from protocol.auth import (
+    GOOGLE_TOKEN_ENDPOINT,
+    GOOGLE_USERINFO_ENDPOINT,
+    LoginError,
+    fetch_userinfo,
+    refresh_access_token,
+    run_login,
+)
 from protocol.auth_frames import (
     decode_auth_result,
     encode_auth,
     encode_authenticated_message,
+    encode_token_refresh,
     recv_auth_frame,
     send_auth_frame,
     send_authenticated_message_frame,
@@ -42,6 +51,7 @@ from protocol.constants import (
     AUTH_FAIL_SESSION_LIMIT,
     AUTH_FAIL_USER_BLOCKED,
     AUTH_STATUS_FAIL,
+    AUTH_STATUS_OK,
     CLIENT_AUTH_TIMEOUT_SECONDS,
     MIN_E2E_FRAME_SIZE,
 )
@@ -138,16 +148,20 @@ async def main(runtime_cfg: Config | None = None):
         print(f"ERRO NO LOGIN GOOGLE: {err}")
         return
     
+    expires_in_sec = int(login_result.get("expires_in", 3600) or 3600)
     auth = {
         "access_token": login_result["access_token"],
+        "refresh_token": login_result.get("refresh_token", ""),
         "id_token": login_result["id_token"],
         "email": login_result["email"],
         "google_sub": login_result["google_sub"],
+        "expires_at": str(time.time() + expires_in_sec),
     }
     nonce = login_result["nonce"]
+    refresh_status = "sim" if auth["refresh_token"] else "não emitido"
     print(
         f"Login Google concluído ({auth['email']}) — "
-        "ID Token e Access Token obtidos."
+        f"ID Token, Access Token e Refresh Token ({refresh_status}) obtidos."
     )
 
     # FASE 2: estabelecer o túnel TLS 1.3 --------
@@ -227,6 +241,7 @@ async def main(runtime_cfg: Config | None = None):
         recipient_id_str: str,
         message_text: str,
     ) -> None:
+        await ensure_fresh_tokens(active_cfg, writer=chat_writer)
         await send_chat_message(
             chat_writer,
             sender_id_bytes,
@@ -234,6 +249,10 @@ async def main(runtime_cfg: Config | None = None):
             message_text,
             id_token=auth["id_token"],
         )
+
+    async def _manual_refresh(chat_writer: asyncio.StreamWriter) -> str:
+        await refresh_session_tokens(active_cfg, writer=chat_writer)
+        return "Novo access_token gerado com refresh_token e enviado ao servidor."
 
     receiver = asyncio.create_task(
         receive_messages(reader, id_a, sk_a, server_certificate=tls_server_certificate)
@@ -247,6 +266,7 @@ async def main(runtime_cfg: Config | None = None):
             client_lock,
             _send_authenticated_from_session,
             user_email=verified_email,
+            refresh_tokens=_manual_refresh,
         )
     except KeyboardInterrupt:
         pass
@@ -317,6 +337,102 @@ async def authenticate_with_server(
     if not ok:
         raise ServerAuthRejectedError(value)
     return value
+
+
+async def refresh_session_tokens(
+    runtime_cfg: Config,
+    *,
+    writer: asyncio.StreamWriter | None = None,
+    token_endpoint: str = GOOGLE_TOKEN_ENDPOINT,
+    userinfo_endpoint: str | None = None,
+) -> dict[str, str]:
+    """Usa o refresh_token da sessão para gerar um novo access_token (e notifica o servidor)."""
+    refresh_token = auth.get("refresh_token", "")
+    if not refresh_token:
+        raise LoginError(
+            "missing_refresh_token",
+            "Nenhum refresh_token disponível nesta sessão (faça login novamente).",
+        )
+
+    refreshed = await asyncio.to_thread(
+        refresh_access_token,
+        refresh_token,
+        runtime_cfg.google_client_id,
+        runtime_cfg.google_client_secret,
+        token_endpoint=token_endpoint,
+    )
+    new_access_token = refreshed["access_token"]
+    new_id_token = refreshed.get("id_token", "")
+    new_refresh_token = refreshed.get("refresh_token") or refresh_token
+    expires_in = int(refreshed.get("expires_in", 3600) or 3600)
+
+    resolved_userinfo = (
+        userinfo_endpoint
+        if userinfo_endpoint is not None
+        else (GOOGLE_USERINFO_ENDPOINT if token_endpoint == GOOGLE_TOKEN_ENDPOINT else None)
+    )
+    if resolved_userinfo:
+        profile = await asyncio.to_thread(
+            fetch_userinfo,
+            new_access_token,
+            userinfo_endpoint=resolved_userinfo,
+        )
+        expected_sub = auth.get("google_sub", "")
+        if expected_sub and profile.get("sub") != expected_sub:
+            raise LoginError(
+                "userinfo_mismatch",
+                "Novo access_token não corresponde ao usuário autenticado.",
+            )
+
+    auth["access_token"] = new_access_token
+    auth["refresh_token"] = new_refresh_token
+    auth["expires_at"] = str(time.time() + expires_in)
+    if new_id_token:
+        auth["id_token"] = new_id_token
+
+    if writer is not None:
+        await send_auth_frame(
+            writer,
+            encode_token_refresh(new_access_token, new_id_token),
+        )
+
+    return dict(auth)
+
+
+async def ensure_fresh_tokens(
+    runtime_cfg: Config,
+    *,
+    writer: asyncio.StreamWriter | None = None,
+    leeway_seconds: float = 60.0,
+    now: float | None = None,
+    token_endpoint: str = GOOGLE_TOKEN_ENDPOINT,
+    userinfo_endpoint: str | None = None,
+) -> bool:
+    """Renova automaticamente access_token/id_token se estiver perto de expirar."""
+    refresh_token = auth.get("refresh_token", "")
+    if not refresh_token:
+        return False
+
+    expires_raw = auth.get("expires_at", "")
+    if not expires_raw:
+        return False
+
+    try:
+        expires_at = float(expires_raw)
+    except ValueError:
+        return False
+
+    current_ts = time.time() if now is None else now
+    if current_ts < expires_at - leeway_seconds:
+        return False
+
+    await refresh_session_tokens(
+        runtime_cfg,
+        writer=writer,
+        token_endpoint=token_endpoint,
+        userinfo_endpoint=userinfo_endpoint,
+    )
+    return True
 
 # FASE 7: validar anúncios administrativos recebidos do servidor.
 async def apply_admin_frame(
@@ -471,6 +587,20 @@ async def receive_messages(
                     )
 
         elif len(payload) < MIN_E2E_FRAME_SIZE:
+            if payload[:1] == bytes([AUTH_STATUS_OK]):
+                try:
+                    ok, _email = decode_auth_result(payload)
+                    if ok:
+                        async with client_lock:
+                            history.setdefault("*", []).append(
+                                {
+                                    "sender": "*",
+                                    "message": "Sessão renovada com refresh_token (novo access_token validado).",
+                                }
+                            )
+                        continue
+                except ValueError:
+                    pass
             if payload[:1] == bytes([AUTH_STATUS_FAIL]):
                 try:
                     ok, reason = decode_auth_result(payload)

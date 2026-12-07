@@ -9,13 +9,22 @@ from client import (
     PeerData,
     add_peer,
     client_lock,
+    ensure_fresh_tokens,
     format_auth_failure,
     receive_messages,
+    refresh_session_tokens,
     send_chat_message,
 )
 from client_terminal import terminal_chat
-from protocol.auth_frames import decode_authenticated_message, encode_auth_fail
+from config import Config
+from protocol.auth_frames import (
+    decode_authenticated_message,
+    decode_token_refresh,
+    encode_auth_fail,
+    encode_auth_ok,
+)
 from protocol.constants import AUTH_FAIL_EXPIRED_TOKEN, AUTH_FAIL_REASONS
+from tests.test_auth_client import MockTokenServer
 from protocol.crypto import (
     encrypt_e2e_message,
     validate_and_decrypt_frame,
@@ -381,6 +390,79 @@ class TestClientPeerRegistration(unittest.TestCase):
 
         self.assertIn("*", history)
         self.assertIn("Login expirado", history["*"][0]["message"])
+
+    def test_ensure_fresh_tokens_renews_access_token_and_notifies_server(self):
+        fake_auth = {
+            "access_token": "ya29.antigo",
+            "refresh_token": "1//refresh-xyz",
+            "id_token": "old.jwt.token",
+            "email": "alice@example.com",
+            "google_sub": "sub-999",
+            "expires_at": "1000.0",
+        }
+        writer = MemoryWriter()
+        cfg = Config(
+            domain="localhost",
+            port=8443,
+            bind="127.0.0.1",
+            google_client_id="cid",
+            google_client_secret="csec",
+            allowed_email_domains=(),
+            blocked_google_subs=(),
+            max_sessions_per_user=2,
+            cert_dir="certs/tls",
+            server_cert_path="certs/tls/fullchain.pem",
+        )
+
+        def refresh_handler(form):
+            self.assertEqual(form["grant_type"], "refresh_token")
+            self.assertEqual(form["refresh_token"], "1//refresh-xyz")
+            return 200, {
+                "access_token": "ya29.novo-gerado",
+                "id_token": "new.jwt.token",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            }
+
+        with MockTokenServer(refresh_handler) as srv, patch("client.auth", fake_auth):
+            # Ainda longe de expirar (now=100 < 1000-60) -> não renova
+            renewed_early = asyncio.run(
+                ensure_fresh_tokens(cfg, writer=writer, now=100.0, token_endpoint=srv.url)
+            )
+            self.assertFalse(renewed_early)
+            self.assertEqual(fake_auth["access_token"], "ya29.antigo")
+
+            # Dentro da janela de expiração (now=960 >= 1000-60) -> renova via refresh_token!
+            renewed = asyncio.run(
+                ensure_fresh_tokens(
+                    cfg,
+                    writer=writer,
+                    now=960.0,
+                    token_endpoint=srv.url,
+                    userinfo_endpoint=srv.userinfo_url,
+                )
+            )
+            self.assertTrue(renewed)
+            self.assertEqual(fake_auth["access_token"], "ya29.novo-gerado")
+            self.assertEqual(fake_auth["id_token"], "new.jwt.token")
+            self.assertEqual(len(writer.frames), 1)
+            acc_sent, id_sent = decode_token_refresh(writer.frames[0][4:])
+            self.assertEqual(acc_sent, "ya29.novo-gerado")
+            self.assertEqual(id_sent, "new.jwt.token")
+
+        # receive_messages trata AUTH_OK de confirmação do refresh limpo
+        history = {}
+        ok_payload = encode_auth_ok("alice@example.com")
+
+        async def run_recv_ok():
+            reader = asyncio.StreamReader()
+            reader.feed_data(len(ok_payload).to_bytes(4, "big") + ok_payload)
+            reader.feed_eof()
+            await receive_messages(reader, uuid.uuid4().bytes, generate_key_pair()[0], b"cert")
+
+        with patch("client.history", history):
+            asyncio.run(run_recv_ok())
+        self.assertIn("refresh_token", history["*"][0]["message"])
 
 
 if __name__ == "__main__":
