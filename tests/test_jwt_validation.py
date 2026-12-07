@@ -21,7 +21,7 @@ from protocol.constants import (
     AUTH_FAIL_JWKS_UNAVAILABLE,
     AUTH_FAIL_NONCE_MISMATCH,
 )
-from protocol.jwt_validation import AuthError, validate_id_token
+from protocol.jwt_validation import AuthError, validate_id_token, verify_access_token
 
 TEST_AUDIENCE = "test-app-1234.apps.googleusercontent.com"
 
@@ -164,6 +164,34 @@ class TestJWTValidation(unittest.TestCase):
         with self.assertRaises(AuthError) as ctx:
             validate_id_token(token, self.nonce, TEST_AUDIENCE, jwks=failing_jwks)
         self.assertEqual(ctx.exception.reason, AUTH_FAIL_JWKS_UNAVAILABLE)
+
+    def test_verify_access_token_validates_userinfo_sub_and_email_verified(self):
+        profile = verify_access_token(
+            "ya29.valid-token",
+            "google-sub-123456",
+            userinfo_fn=lambda _tok: {
+                "sub": "google-sub-123456",
+                "email": "alice@example.com",
+                "email_verified": True,
+            },
+        )
+        self.assertEqual(profile["sub"], "google-sub-123456")
+
+        with self.assertRaises(AuthError) as ctx_sub:
+            verify_access_token(
+                "ya29.other-user",
+                "google-sub-123456",
+                userinfo_fn=lambda _tok: {"sub": "outro-sub", "email_verified": True},
+            )
+        self.assertEqual(ctx_sub.exception.reason, AUTH_FAIL_INVALID_TOKEN)
+
+        with self.assertRaises(AuthError) as ctx_unverified:
+            verify_access_token(
+                "ya29.unverified",
+                "google-sub-123456",
+                userinfo_fn=lambda _tok: {"sub": "google-sub-123456", "email_verified": False},
+            )
+        self.assertEqual(ctx_unverified.exception.reason, AUTH_FAIL_EMAIL_NOT_VERIFIED)
 
 
 if __name__ == "__main__":

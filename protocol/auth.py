@@ -14,6 +14,7 @@ import requests
 
 GOOGLE_AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token"
+GOOGLE_USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo"
 OAUTH_SCOPES = "openid email profile"
 
 # Pages HTML de sucesso e erro para o callback do login Google.
@@ -261,9 +262,9 @@ def exchange_code_for_token(
     *,
     token_endpoint: str = GOOGLE_TOKEN_ENDPOINT,
     timeout: float = 30.0,
-) -> str:
-    """Troca o authorization code + code_verifier (PKCE) por um ID Token (JWT)."""
-    
+) -> dict[str, Any]:
+    """Troca o authorization code + code_verifier (PKCE) pelos tokens OAuth/OIDC (access_token e id_token)."""
+
     # Faz a requisição POST para o endpoint de token do Google
     try:
         response = requests.post(
@@ -281,7 +282,7 @@ def exchange_code_for_token(
     except requests.RequestException as exc:
         raise LoginError(
             "token_exchange_network_error",
-            f"Falha de rede ao trocar código OAuth pelo ID Token: {exc}",
+            f"Falha de rede ao trocar código OAuth pelos tokens: {exc}",
         ) from exc
 
     # Tenta decodificar a resposta JSON do Google
@@ -300,11 +301,59 @@ def exchange_code_for_token(
         detail = f"{err_code}: {err_desc}" if err_desc else err_code
         raise LoginError(err_code, f"Falha na troca do código OAuth ({detail}).")
 
+    access_token = body.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise LoginError("missing_access_token", "Resposta do provedor OAuth não contém access_token.")
+
     id_token = body.get("id_token")
     if not isinstance(id_token, str) or not id_token:
         raise LoginError("missing_id_token", "Resposta do provedor OIDC não contém id_token.")
-    
-    return id_token
+
+    return {
+        "access_token": access_token,
+        "id_token": id_token,
+        "token_type": str(body.get("token_type", "Bearer")),
+        "expires_in": body.get("expires_in"),
+    }
+
+
+def fetch_userinfo(
+    access_token: str,
+    *,
+    userinfo_endpoint: str = GOOGLE_USERINFO_ENDPOINT,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """Consulta o endpoint UserInfo usando o access_token (Bearer OAuth 2.0)."""
+    if not isinstance(access_token, str) or not access_token:
+        raise LoginError("missing_access_token", "access_token ausente para consulta ao UserInfo.")
+
+    try:
+        response = requests.get(
+            userinfo_endpoint,
+            headers={"Authorization": f"Bearer {access_token}"},
+            timeout=timeout,
+        )
+    except requests.RequestException as exc:
+        raise LoginError(
+            "userinfo_network_error",
+            f"Falha de rede ao consultar UserInfo com access_token: {exc}",
+        ) from exc
+
+    if response.status_code != 200:
+        raise LoginError(
+            "invalid_access_token",
+            f"UserInfo rejeitou o access_token (HTTP {response.status_code}).",
+        )
+
+    try:
+        profile = response.json()
+    except ValueError as exc:
+        raise LoginError("invalid_userinfo_response", "Resposta UserInfo inválida.") from exc
+
+    if not isinstance(profile, dict):
+        raise LoginError("invalid_userinfo_response", "Resposta UserInfo malformada.")
+    return profile
+
 
 def extract_unverified_claims(id_token: str, expected_nonce: str) -> dict[str, Any]:
     """Lê claims localmente para conferência de nonce e exibição na UI."""
@@ -325,6 +374,10 @@ def extract_unverified_claims(id_token: str, expected_nonce: str) -> dict[str, A
         raise LoginError("nonce_mismatch", "Nonce do ID Token não confere com o enviado no login.")
     return payload
 
+
+_SENTINEL_ENDPOINT = object()
+
+
 def run_login(
     client_id: str,
     client_secret: str,
@@ -333,9 +386,10 @@ def run_login(
     open_browser: Callable[[str], Any] = webbrowser.open,
     token_endpoint: str = GOOGLE_TOKEN_ENDPOINT,
     auth_endpoint: str = GOOGLE_AUTH_ENDPOINT,
+    userinfo_endpoint: Any = _SENTINEL_ENDPOINT,
 ) -> dict[str, str]:
-    """Executa o fluxo completo Authorization Code + PKCE e retorna o objeto auth"""
-    
+    """Executa Authorization Code + PKCE, captura access_token + id_token e consulta UserInfo."""
+
     # Valida se as credenciais do Google estão configuradas
     if not client_id or not client_secret:
         raise LoginError(
@@ -344,7 +398,7 @@ def run_login(
         )
 
     verifier, challenge, state, nonce = generate_pkce()
-    
+
     # LoopbackCallbackServer é usado para receber o redirect do Google com o código de autorização.
     with LoopbackCallbackServer(expected_state=state) as callback_server:
         auth_url = build_auth_url(
@@ -359,7 +413,7 @@ def run_login(
         code = callback_server.wait_for_code(timeout=timeout)
         redirect_uri = callback_server.redirect_uri
 
-    id_token = exchange_code_for_token(
+    tokens = exchange_code_for_token(
         code=code,
         verifier=verifier,
         redirect_uri=redirect_uri,
@@ -367,12 +421,37 @@ def run_login(
         client_secret=client_secret,
         token_endpoint=token_endpoint,
     )
+    access_token = tokens["access_token"]
+    id_token = tokens["id_token"]
     claims = extract_unverified_claims(id_token, expected_nonce=nonce)
 
+    # Usa o access_token no endpoint /userinfo do Google (ou endpoint injetado em testes).
+    if userinfo_endpoint is _SENTINEL_ENDPOINT:
+        resolved_userinfo = (
+            GOOGLE_USERINFO_ENDPOINT if token_endpoint == GOOGLE_TOKEN_ENDPOINT else None
+        )
+    else:
+        resolved_userinfo = userinfo_endpoint
+
+    email = str(claims.get("email", ""))
+    google_sub = str(claims.get("sub", ""))
+    name = str(claims.get("name", ""))
+
+    if resolved_userinfo:
+        userinfo = fetch_userinfo(access_token, userinfo_endpoint=resolved_userinfo)
+        if userinfo.get("sub") != google_sub:
+            raise LoginError(
+                "userinfo_mismatch",
+                "Identidade do access_token (UserInfo) não corresponde ao ID Token.",
+            )
+        email = str(userinfo.get("email") or email)
+        name = str(userinfo.get("name") or name)
+
     return {
+        "access_token": access_token,
         "id_token": id_token,
-        "email": str(claims.get("email", "")),
-        "google_sub": str(claims.get("sub", "")),
-        "name": str(claims.get("name", "")),
+        "email": email,
+        "google_sub": google_sub,
+        "name": name,
         "nonce": nonce,
     }

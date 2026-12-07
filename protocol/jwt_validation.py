@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 import jwt
+import requests
 from jwt import PyJWKClient, PyJWKClientConnectionError, PyJWKClientError
 
 from protocol.constants import (
@@ -27,6 +28,7 @@ from protocol.constants import (
 )
 
 GOOGLE_JWKS_URI = "https://www.googleapis.com/oauth2/v3/certs"
+GOOGLE_USERINFO_URI = "https://openidconnect.googleapis.com/v1/userinfo"
 GOOGLE_VALID_ISSUERS = frozenset({"accounts.google.com", "https://accounts.google.com"})
 JWT_LEEWAY_SECONDS = 60
 
@@ -182,3 +184,57 @@ def authorize_user(
 
     if active_user_sessions >= max_sessions_per_user:
         raise AuthError(AUTH_FAIL_SESSION_LIMIT, "Limite de sessões simultâneas atingido")
+
+
+def verify_access_token(
+    access_token: str,
+    expected_sub: str,
+    *,
+    userinfo_endpoint: str = GOOGLE_USERINFO_URI,
+    timeout: float = 10.0,
+    userinfo_fn: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Valida o access_token OAuth 2.0 no endpoint UserInfo e confirma o sub da sessão."""
+    if not isinstance(access_token, str) or not access_token:
+        raise AuthError(AUTH_FAIL_INVALID_TOKEN, "Access token OAuth 2.0 ausente")
+
+    if userinfo_fn is not None:
+        profile = userinfo_fn(access_token)
+    else:
+        try:
+            response = requests.get(
+                userinfo_endpoint,
+                headers={"Authorization": f"Bearer {access_token}"},
+                timeout=timeout,
+            )
+        except requests.RequestException as exc:
+            raise AuthError(
+                AUTH_FAIL_JWKS_UNAVAILABLE,
+                "Falha ao consultar endpoint UserInfo do Google",
+            ) from exc
+
+        if response.status_code in (401, 403):
+            raise AuthError(
+                AUTH_FAIL_INVALID_TOKEN,
+                "Access token OAuth 2.0 inválido, expirado ou revogado",
+            )
+        if response.status_code != 200:
+            raise AuthError(
+                AUTH_FAIL_JWKS_UNAVAILABLE,
+                f"Erro inesperado do UserInfo (HTTP {response.status_code})",
+            )
+
+        try:
+            profile = response.json()
+        except ValueError as exc:
+            raise AuthError(AUTH_FAIL_INVALID_TOKEN, "Resposta UserInfo inválida") from exc
+
+    if not isinstance(profile, dict) or profile.get("sub") != expected_sub:
+        raise AuthError(
+            AUTH_FAIL_INVALID_TOKEN,
+            "Access token não corresponde ao usuário do ID Token",
+        )
+    if profile.get("email_verified") is not True:
+        raise AuthError(AUTH_FAIL_EMAIL_NOT_VERIFIED, "E-mail no UserInfo não verificado")
+
+    return profile

@@ -20,9 +20,9 @@ As fases do protocolo estão implementadas em mais de um arquivo. Use este mapa.
 | Fase | Caminho no código |
 |---|---|
 | 0 - Credenciais e TLS 1.3 do servidor | `server.main()` chama `load_server_identity()` e `server_context()`|
-| 1 - Login Google (PKCE) | `client.main()` chama `run_login()`, `LoopbackCallbackServer`, `exchange_code_for_token()`. |
+| 1 - Login Google (PKCE) | `client.main()` chama `run_login()`, `LoopbackCallbackServer`, `exchange_code_for_token()` (capturando `access_token` e `id_token`) e `fetch_userinfo()` (usando o `access_token`). |
 | 2 - Túnel TLS 1.3 | `client.connect_tls()` usa `client_context()`. |
-| 3 - Frame AUTH e validação OIDC | `client.authenticate_with_server()` monta o frame com `auth_frames.py`; `server.authenticate_connection()` valida com `validate_id_token()` e `authorize_user()` na conexão inicial; `server.verify_message_authorization()` revalida o token a cada mensagem enviada. |
+| 3 - Frame AUTH e validação OIDC | `client.authenticate_with_server()` monta o frame com `auth_frames.py` (`id_token`, `nonce` e `access_token`); `server.authenticate_connection()` valida com `validate_id_token()`, `verify_access_token()` e `authorize_user()` na conexão inicial; `server.verify_message_authorization()` revalida o token a cada mensagem enviada. |
 | 4 - Registro do cliente | `client.main()` gera o ID e o par X25519, monta o registro e chama `send_frame()` em `protocol/framing.py`. |
 | 5 - Handshake do servidor | `server.registration()` usa `create_server_handshake_response()` em `protocol/handshake.py`. |
 | 6 - Validação do handshake | `client.main()` verifica a resposta com `verify_server_handshake_response()` em `protocol/handshake.py` (fingerprint TLS + RSA-PSS). |
@@ -62,7 +62,13 @@ O cliente executa `run_login()`:
 3. **Abre o navegador** na URL de autorização do Google
 4. O usuário autentica no Google e o navegador é redirecionado ao loopback com `code` e `state`.
 5. Valida o state e responde ao navegador com uma página HTML de sucesso ou erro.
-6. **Troca o código no endpoint `/token`:** `POST` com `code`, `code_verifier` e recebe o **ID Token (JWT)**.
+6. **Troca o código no endpoint `/token`:** `POST` com `code`, `code_verifier` e recebe tanto o **`access_token` (OAuth 2.0)** quanto o **`id_token` (JWT OIDC)**.
+7. **Consulta `/userinfo` com o `access_token`:** `fetch_userinfo()` envia `Authorization: Bearer <access_token>` para `https://openidconnect.googleapis.com/v1/userinfo`, confirmando que o perfil retornado corresponde ao `sub` do `id_token`.
+
+### Papel de cada token (OAuth 2.0 vs OIDC)
+
+- **`access_token` (OAuth 2.0):** credencial Bearer usada para consultar APIs protegidas do provedor (como `/userinfo`) tanto pelo cliente após a troca do código quanto pelo servidor na autenticação inicial (`verify_access_token()`).
+- **`id_token` (OIDC):** JWT assinado pelo Google em RS256 com a identidade do usuário, validado criptograficamente pelo servidor via **JWKS** na abertura da sessão e em cada mensagem enviada.
 
 
 ### Conceito: por que PKCE, state e nonce
@@ -106,7 +112,7 @@ Dentro do túnel, o cliente envia o frame AUTH e só avança se o servidor aprov
 O wire format segue o padrão de frames do projeto (prefixo de 4 bytes big-endian com o tamanho do payload):
 
 ```text
-AUTH      (C → S): Pre(4B) || token_len(4B) || id_token (UTF-8) || nonce (43B ASCII)
+AUTH      (C → S): Pre(4B) || token_len(4B) || id_token (UTF-8) || nonce (43B ASCII) [|| access_len(4B) || access_token (UTF-8)]
 AUTH_OK   (S → C): Pre(4B) || 0x01 || email_len(4B) || email (UTF-8)
 AUTH_FAIL (S → C): Pre(4B) || 0x00 || reason_len(4B) || reason (UTF-8)
 MSG_AUTH  (C → S): Pre(4B) || "WUM1"(4B) || token_len(4B) || id_token (UTF-8) || frame_len(4B) || e2e_frame
@@ -118,6 +124,8 @@ Ao receber o AUTH, o servidor executa `authenticate_connection()`:
    - **Estrutura:** três segmentos, e o algoritmo do header precisa ser **RS256** (qualquer outro é rejeitado);
    - **Assinatura:** verificada com a chave pública do Google obtida das **JWKS**, selecionada pela `kid` do header;
    - **Claims obrigatórios:** confere `exp`, `iat` (rejeita futuro além do leeway de 60s e tokens com idade superior a 1h), `aud == GOOGLE_CLIENT_ID`, `iss` oficial do Google, `nonce` da sessão e `email_verified is True`.
+2. **Valida o Access Token (OAuth 2.0)** com `verify_access_token()`:
+   - Quando enviado no frame `AUTH`, consulta o endpoint `https://openidconnect.googleapis.com/v1/userinfo` usando `Authorization: Bearer <access_token>` e confere se o `sub` ativo e o `email_verified` conferem com o `id_token`.
 2. **Aplica as políticas** com `authorize_user()`:
    - `ALLOWED_EMAIL_DOMAINS` — só aceita domínios autorizados;
    - `BLOCKED_GOOGLE_SUBS` — bloqueia usuários específicos pelo `sub`;

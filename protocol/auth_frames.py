@@ -1,7 +1,7 @@
 """Codecs e framing do protocolo de autenticação OIDC (AUTH / AUTH_OK / AUTH_FAIL / MSG_AUTH).
 
 Wire format (prefixado por 4 bytes big-endian com o tamanho do payload):
-- AUTH      (C -> S): token_len(4B) || id_token(UTF-8) || nonce(43B ASCII)
+- AUTH      (C -> S): token_len(4B) || id_token(UTF-8) || nonce(43B ASCII) [|| access_len(4B) || access_token(UTF-8)]
 - AUTH_OK   (S -> C): status(1B=0x01) || email_len(4B) || email(UTF-8)
 - AUTH_FAIL (S -> C): status(1B=0x00) || reason_len(4B) || reason(UTF-8)
 - MSG_AUTH  (C -> S): b"WUM1"(4B) || token_len(4B) || id_token(UTF-8) || frame_len(4B) || e2e_frame
@@ -24,12 +24,14 @@ from protocol.constants import (
 )
 
 
-def encode_auth(id_token: str, nonce: str) -> bytes:
-    """Serializa um frame AUTH com id_token UTF-8 e nonce ASCII de 43 bytes."""
+def encode_auth(id_token: str, nonce: str, access_token: str = "") -> bytes:
+    """Serializa um frame AUTH com id_token, nonce (43B) e access_token OAuth opcional."""
     if not isinstance(id_token, str) or not id_token:
         raise ValueError("id_token deve ser uma string não vazia")
     if not isinstance(nonce, str):
         raise ValueError("nonce deve ser uma string")
+    if not isinstance(access_token, str):
+        raise ValueError("access_token deve ser uma string")
 
     try:
         nonce_bytes = nonce.encode("ascii")
@@ -44,6 +46,10 @@ def encode_auth(id_token: str, nonce: str) -> bytes:
 
     token_bytes = id_token.encode("utf-8")
     payload = len(token_bytes).to_bytes(4, "big") + token_bytes + nonce_bytes
+    if access_token:
+        access_bytes = access_token.encode("utf-8")
+        payload += len(access_bytes).to_bytes(4, "big") + access_bytes
+
     if len(payload) > MAX_AUTH_PAYLOAD:
         raise ValueError(
             f"Payload AUTH excede o limite de {MAX_AUTH_PAYLOAD} bytes ({len(payload)} bytes)"
@@ -51,26 +57,46 @@ def encode_auth(id_token: str, nonce: str) -> bytes:
     return payload
 
 
-def decode_auth(payload: bytes) -> tuple[str, str]:
-    """Decodifica um frame AUTH retornando (id_token, nonce)."""
+def decode_auth_bundle(payload: bytes) -> tuple[str, str, str]:
+    """Decodifica um frame AUTH retornando (id_token, nonce, access_token)."""
     if len(payload) > MAX_AUTH_PAYLOAD:
         raise ValueError(f"Payload AUTH excede o limite de {MAX_AUTH_PAYLOAD} bytes")
     if len(payload) < 4 + 1 + AUTH_NONCE_LENGTH:
         raise ValueError("Payload AUTH muito curto ou malformado")
 
     token_len = int.from_bytes(payload[:4], "big")
-    expected_len = 4 + token_len + AUTH_NONCE_LENGTH
-    if token_len == 0 or len(payload) != expected_len:
+    base_len = 4 + token_len + AUTH_NONCE_LENGTH
+    if token_len == 0 or len(payload) < base_len:
         raise ValueError("Tamanho do frame AUTH inconsistente com token_len e nonce")
 
     token_bytes = payload[4 : 4 + token_len]
-    nonce_bytes = payload[4 + token_len :]
+    nonce_bytes = payload[4 + token_len : base_len]
+
+    access_token = ""
+    if len(payload) > base_len:
+        if len(payload) < base_len + 4:
+            raise ValueError("Frame AUTH truncado ao ler access_token")
+        access_len = int.from_bytes(payload[base_len : base_len + 4], "big")
+        if access_len == 0 or len(payload) != base_len + 4 + access_len:
+            raise ValueError("Tamanho do access_token no frame AUTH inconsistente")
+        access_bytes = payload[base_len + 4 :]
+        try:
+            access_token = access_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError("access_token UTF-8 inválido no frame AUTH") from exc
+
     try:
         id_token = token_bytes.decode("utf-8")
         nonce = nonce_bytes.decode("ascii")
     except UnicodeDecodeError as exc:
         raise ValueError("Codificação inválida no frame AUTH") from exc
 
+    return id_token, nonce, access_token
+
+
+def decode_auth(payload: bytes) -> tuple[str, str]:
+    """Decodifica um frame AUTH retornando (id_token, nonce)."""
+    id_token, nonce, _access_token = decode_auth_bundle(payload)
     return id_token, nonce
 
 

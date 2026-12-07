@@ -22,6 +22,7 @@ from protocol.auth import (
     build_auth_url,
     exchange_code_for_token,
     extract_unverified_claims,
+    fetch_userinfo,
     generate_pkce,
     run_login,
 )
@@ -29,22 +30,18 @@ from protocol.constants import AUTH_NONCE_LENGTH
 
 
 class MockTokenServer:
-    """Servidor HTTP local que simula https://oauth2.googleapis.com/token."""
+    """Servidor HTTP local que simula /token e /userinfo do Google."""
 
-    def __init__(self, handler_fn):
+    def __init__(self, handler_fn, userinfo_handler_fn=None):
         self.received_forms: list[dict[str, str]] = []
+        self.userinfo_auth_headers: list[str] = []
         parent = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, format, *args):  # noqa: A002
                 return
 
-            def do_POST(self):  # noqa: N802
-                length = int(self.headers.get("Content-Length", "0"))
-                raw = self.rfile.read(length).decode("utf-8")
-                form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
-                parent.received_forms.append(form)
-                status, payload = handler_fn(form)
+            def _write_json(self, status: int, payload: dict):
                 body = json.dumps(payload).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json")
@@ -52,8 +49,32 @@ class MockTokenServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length).decode("utf-8")
+                form = {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+                parent.received_forms.append(form)
+                status, payload = handler_fn(form)
+                self._write_json(status, payload)
+
+            def do_GET(self):  # noqa: N802
+                auth_header = self.headers.get("Authorization", "")
+                parent.userinfo_auth_headers.append(auth_header)
+                if userinfo_handler_fn is not None:
+                    status, payload = userinfo_handler_fn(auth_header)
+                else:
+                    status, payload = 200, {
+                        "sub": "sub-999",
+                        "email": "bob@example.com",
+                        "email_verified": True,
+                        "name": "Bob",
+                    }
+                self._write_json(status, payload)
+
         self._httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self._httpd.server_address[1]}/token"
+        port = self._httpd.server_address[1]
+        self.url = f"http://127.0.0.1:{port}/token"
+        self.userinfo_url = f"http://127.0.0.1:{port}/userinfo"
         self._thread = threading.Thread(
             target=self._httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
         )
@@ -184,7 +205,12 @@ class TestOAuthClient(unittest.TestCase):
                 algorithm="RS256",
                 headers={"kid": "k1"},
             )
-            return 200, {"id_token": id_token, "token_type": "Bearer"}
+            return 200, {
+                "access_token": "ya29.mock-access-bob",
+                "id_token": id_token,
+                "token_type": "Bearer",
+                "expires_in": 3600,
+            }
 
         with MockTokenServer(token_handler) as mock_google:
             auth = run_login(
@@ -193,12 +219,15 @@ class TestOAuthClient(unittest.TestCase):
                 timeout=5.0,
                 open_browser=fake_browser,
                 token_endpoint=mock_google.url,
+                userinfo_endpoint=mock_google.userinfo_url,
             )
+            self.assertEqual(auth["access_token"], "ya29.mock-access-bob")
             self.assertEqual(auth["email"], "bob@example.com")
             self.assertEqual(auth["google_sub"], "sub-999")
             self.assertEqual(auth["nonce"], captured_nonce["nonce"])
             self.assertEqual(mock_google.received_forms[0]["code"], "auth-code-99")
             self.assertEqual(mock_google.received_forms[0]["grant_type"], "authorization_code")
+            self.assertEqual(mock_google.userinfo_auth_headers, ["Bearer ya29.mock-access-bob"])
 
     def test_extract_unverified_claims_rejects_nonce_mismatch_and_exchange_errors(self):
         now = int(time.time())
@@ -218,6 +247,22 @@ class TestOAuthClient(unittest.TestCase):
                     token_endpoint=err_srv.url,
                 )
             self.assertEqual(err_ctx.exception.reason, "invalid_grant")
+
+        with MockTokenServer(lambda _f: (200, {"id_token": token})) as no_access_srv:
+            with self.assertRaises(LoginError) as miss_ctx:
+                exchange_code_for_token(
+                    "ok", "ver", "http://127.0.0.1:1/callback", "cid", "csec",
+                    token_endpoint=no_access_srv.url,
+                )
+            self.assertEqual(miss_ctx.exception.reason, "missing_access_token")
+
+        with MockTokenServer(
+            lambda _f: (200, {}),
+            userinfo_handler_fn=lambda _hdr: (401, {"error": "invalid_token"}),
+        ) as bad_userinfo_srv:
+            with self.assertRaises(LoginError) as ui_ctx:
+                fetch_userinfo("ya29.revoked", userinfo_endpoint=bad_userinfo_srv.userinfo_url)
+            self.assertEqual(ui_ctx.exception.reason, "invalid_access_token")
 
 
 if __name__ == "__main__":

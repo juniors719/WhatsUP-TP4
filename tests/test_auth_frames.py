@@ -8,6 +8,7 @@ import unittest
 
 from protocol.auth_frames import (
     decode_auth,
+    decode_auth_bundle,
     decode_auth_result,
     decode_authenticated_message,
     encode_auth,
@@ -52,6 +53,16 @@ class TestAuthFrames(unittest.TestCase):
         decoded_token, decoded_nonce = decode_auth(payload)
         self.assertEqual(decoded_token, token)
         self.assertEqual(decoded_nonce, self.nonce)
+
+        payload_with_access = encode_auth(token, self.nonce, access_token="ya29.abc-xyz")
+        tok2, nonce2, access2 = decode_auth_bundle(payload_with_access)
+        self.assertEqual(tok2, token)
+        self.assertEqual(nonce2, self.nonce)
+        self.assertEqual(access2, "ya29.abc-xyz")
+
+        # access_token truncado no frame AUTH deve ser rejeitado
+        with self.assertRaises(ValueError):
+            decode_auth_bundle(payload_with_access[:-2])
 
     def test_auth_ok_and_fail_roundtrip(self):
         ok_payload = encode_auth_ok("alice@example.com")

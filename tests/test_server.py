@@ -475,6 +475,36 @@ class TestServerRegistration(unittest.TestCase):
                 self.assertEqual(reason, expected_reason)
                 self.assertTrue(sender_writer.closed)
 
+    def test_handle_client_verifies_access_token_via_userinfo_when_provided(self):
+        nonce = secrets.token_urlsafe(32)
+        token = self._mint_token(nonce, sub="sub-alice", email="alice@example.com")
+        auth_with_access = encode_auth(token, nonce, access_token="ya29.bad-access")
+        writer = CaptureWriter()
+        sessions = {}
+
+        async def run_bad_access():
+            reader = asyncio.StreamReader()
+            reader.feed_data(len(auth_with_access).to_bytes(4, "big") + auth_with_access)
+            reader.feed_eof()
+            with (
+                patch.object(server, "sessions", sessions),
+                patch.object(server, "SERVER_PRIV_KEY", self.server_private_key),
+                patch.object(server, "SERVER_CERT_BYTES", self.server_cert_bytes),
+            ):
+                await server.handle_client(
+                    reader,
+                    writer,
+                    runtime_cfg=_make_cfg(),
+                    jwks=self.oidc_jwks,
+                    userinfo_fn=lambda _tok: {"sub": "outro-sub", "email_verified": True},
+                )
+
+        asyncio.run(run_bad_access())
+        ok, reason = decode_auth_result(writer.frames[0][4:])
+        self.assertFalse(ok)
+        self.assertEqual(reason, AUTH_FAIL_INVALID_TOKEN)
+        self.assertTrue(writer.closed)
+
 
 if __name__ == "__main__":
     unittest.main()

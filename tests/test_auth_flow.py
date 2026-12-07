@@ -108,22 +108,45 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
 
         def token_handler(_form: dict[str, str]):
             return 200, {
+                "access_token": f"ya29.flow-{sub}",
                 "id_token": self._mint_id_token(captured["nonce"], sub=sub, email=email),
                 "token_type": "Bearer",
+                "expires_in": 3600,
             }
 
-        with MockTokenServer(token_handler) as mock_google:
+        def userinfo_handler(auth_header: str):
+            if auth_header != f"Bearer ya29.flow-{sub}":
+                return 401, {"error": "invalid_token"}
+            return 200, {"sub": sub, "email": email, "email_verified": True}
+
+        with MockTokenServer(token_handler, userinfo_handler_fn=userinfo_handler) as mock_google:
             return run_login(
                 client_id=FLOW_AUD,
                 client_secret="flow-secret",
                 timeout=5.0,
                 open_browser=fake_browser,
                 token_endpoint=mock_google.url,
+                userinfo_endpoint=mock_google.userinfo_url,
             )
 
     def test_full_e2e_flow_with_two_authenticated_clients_over_tls_1_3(self):
         auth_a = self._simulate_oauth_login("sub-alice", "alice@example.com")
         auth_b = self._simulate_oauth_login("sub-bob", "bob@example.com")
+        self.assertEqual(auth_a["access_token"], "ya29.flow-sub-alice")
+        self.assertEqual(auth_b["access_token"], "ya29.flow-sub-bob")
+
+        access_profiles = {
+            "ya29.flow-sub-alice": {
+                "sub": "sub-alice",
+                "email": "alice@example.com",
+                "email_verified": True,
+            },
+            "ya29.flow-sub-bob": {
+                "sub": "sub-bob",
+                "email": "bob@example.com",
+                "email_verified": True,
+            },
+        }
 
         runtime_cfg = Config(
             domain="localhost",
@@ -147,7 +170,11 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
             ):
                 srv = await asyncio.start_server(
                     lambda r, w: server.handle_client(
-                        r, w, runtime_cfg=runtime_cfg, jwks=self.oidc_jwks
+                        r,
+                        w,
+                        runtime_cfg=runtime_cfg,
+                        jwks=self.oidc_jwks,
+                        userinfo_fn=lambda tok: access_profiles[tok],
                     ),
                     "127.0.0.1",
                     0,
@@ -164,7 +191,11 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                     self.assertEqual(tls_a.version(), "TLSv1.3")
                     cert_a = tls_a.getpeercert(binary_form=True)
                     email_a = await client.authenticate_with_server(
-                        r_a, w_a, auth_a["id_token"], auth_a["nonce"]
+                        r_a,
+                        w_a,
+                        auth_a["id_token"],
+                        auth_a["nonce"],
+                        access_token=auth_a["access_token"],
                     )
                     self.assertEqual(email_a, "alice@example.com")
 
@@ -184,7 +215,11 @@ class TestFullAuthAndE2EFlow(unittest.TestCase):
                     tls_b = w_b.get_extra_info("ssl_object")
                     cert_b = tls_b.getpeercert(binary_form=True)
                     email_b = await client.authenticate_with_server(
-                        r_b, w_b, auth_b["id_token"], auth_b["nonce"]
+                        r_b,
+                        w_b,
+                        auth_b["id_token"],
+                        auth_b["nonce"],
+                        access_token=auth_b["access_token"],
                     )
                     self.assertEqual(email_b, "bob@example.com")
 

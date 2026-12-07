@@ -12,7 +12,7 @@ from protocol.admin import (
     create_admin_frame,
 )
 from protocol.auth_frames import (
-    decode_auth,
+    decode_auth_bundle,
     decode_authenticated_message,
     encode_auth_fail,
     encode_auth_ok,
@@ -33,7 +33,12 @@ from protocol.constants import (
 )
 from protocol.framing import recv_frame, send_frame
 from protocol.handshake import create_server_handshake_response
-from protocol.jwt_validation import AuthError, authorize_user, validate_id_token
+from protocol.jwt_validation import (
+    AuthError,
+    authorize_user,
+    validate_id_token,
+    verify_access_token,
+)
 from protocol.keys import deserialize_public_key
 from protocol.tls import load_server_identity, server_context
 
@@ -70,6 +75,7 @@ async def authenticate_connection(
     runtime_cfg: Config,
     *,
     jwks: Any | None = None,
+    userinfo_fn: Any | None = None,
     auth_timeout: float = AUTH_TIMEOUT_SECONDS,
 ) -> tuple[str, str, str]:
 
@@ -77,7 +83,7 @@ async def authenticate_connection(
 
     try:
         raw_auth = await asyncio.wait_for(recv_auth_frame(reader), timeout=auth_timeout)
-        raw_jwt, nonce = decode_auth(raw_auth)
+        raw_jwt, nonce, access_token = decode_auth_bundle(raw_auth)
     except asyncio.TimeoutError:
         print(f"[AUTH] Timeout aguardando frame AUTH de {peername}.")
         raise
@@ -90,6 +96,7 @@ async def authenticate_connection(
 
     google_sub = ""
     email = ""
+    access_verified = False
     try:
         claims = await asyncio.to_thread(
             validate_id_token,
@@ -100,6 +107,17 @@ async def authenticate_connection(
         )
         google_sub = str(claims["sub"])
         email = str(claims["email"])
+
+        # Se o cliente enviou access_token (padrão OAuth2), valida contra o UserInfo
+        # do Google (ou userinfo_fn injetado em testes).
+        if access_token and (userinfo_fn is not None or jwks is None):
+            await asyncio.to_thread(
+                verify_access_token,
+                access_token,
+                google_sub,
+                userinfo_fn=userinfo_fn,
+            )
+            access_verified = True
 
         async with sessions_lock:
             active_count = count_user_sessions(google_sub)
@@ -117,7 +135,8 @@ async def authenticate_connection(
         raise
 
     domain = email.rsplit("@", 1)[1].lower()
-    print(f"[AUTH] Usuário autenticado: sub={google_sub}, email={email}, dominio={domain}")
+    token_mode = "ID Token + Access Token" if access_verified else "ID Token"
+    print(f"[AUTH] Usuário autenticado ({token_mode}): sub={google_sub}, email={email}, dominio={domain}")
     await send_auth_frame(writer, encode_auth_ok(email))
     return google_sub, email, nonce
 
@@ -161,6 +180,7 @@ async def handle_client(
     runtime_cfg: Config | None = None,
     *,
     jwks: Any | None = None,
+    userinfo_fn: Any | None = None,
     auth_timeout: float = AUTH_TIMEOUT_SECONDS,
 ):
     active_cfg = runtime_cfg if runtime_cfg is not None else load_config()
@@ -170,12 +190,13 @@ async def handle_client(
     user_email = ""
 
     try:
-        # FASE 3: exige AUTH e valida a identidade OIDC antes de aceitar o registro.
+        # FASE 3: exige AUTH e valida a identidade OIDC + OAuth2 antes de aceitar o registro.
         google_sub, user_email, session_nonce = await authenticate_connection(
             reader,
             writer,
             active_cfg,
             jwks=jwks,
+            userinfo_fn=userinfo_fn,
             auth_timeout=auth_timeout,
         )
 

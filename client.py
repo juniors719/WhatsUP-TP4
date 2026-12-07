@@ -139,11 +139,16 @@ async def main(runtime_cfg: Config | None = None):
         return
     
     auth = {
+        "access_token": login_result["access_token"],
         "id_token": login_result["id_token"],
         "email": login_result["email"],
-        "google_sub": login_result["google_sub"], 
+        "google_sub": login_result["google_sub"],
     }
     nonce = login_result["nonce"]
+    print(
+        f"Login Google concluído ({auth['email']}) — "
+        "ID Token e Access Token obtidos."
+    )
 
     # FASE 2: estabelecer o túnel TLS 1.3 --------
     try:
@@ -159,10 +164,14 @@ async def main(runtime_cfg: Config | None = None):
         await writer.wait_closed()
         return
 
-    # FASE 3: enviar AUTH no túnel TLS e aguardar a validação OIDC do servidor.
+    # FASE 3: enviar AUTH no túnel TLS e aguardar a validação OIDC/OAuth2 do servidor.
     try:
         verified_email = await authenticate_with_server(
-            reader, writer, auth["id_token"], nonce
+            reader,
+            writer,
+            auth["id_token"],
+            nonce,
+            access_token=auth["access_token"],
         )
         auth["email"] = verified_email
         print(f"Autenticado no servidor como {verified_email} (TLS 1.3 ativo).")
@@ -289,9 +298,10 @@ async def authenticate_with_server(
     id_token: str,
     nonce: str,
     *,
+    access_token: str = "",
     timeout: float = CLIENT_AUTH_TIMEOUT_SECONDS,
 ) -> str:
-    await send_auth_frame(writer, encode_auth(id_token, nonce))
+    await send_auth_frame(writer, encode_auth(id_token, nonce, access_token=access_token))
     try:
         raw_reply = await asyncio.wait_for(recv_auth_frame(reader), timeout=timeout)
     except asyncio.TimeoutError as exc:

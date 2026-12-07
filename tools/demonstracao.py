@@ -289,6 +289,11 @@ async def run_demo() -> None:
             cert_dir=str(tls_dir),
             server_cert_path=str(tls_dir / "fullchain.pem"),
         )
+        demo_access_profiles = {
+            "ya29.demo-alice": {"sub": "demo-sub-a", "email": "alice@demo.invalid", "email_verified": True},
+            "ya29.demo-bob": {"sub": "demo-sub-b", "email": "bob@demo.invalid", "email_verified": True},
+            "ya29.demo-charlie": {"sub": "demo-sub-msg", "email": "charlie@demo.invalid", "email_verified": True},
+        }
         server_sessions: dict[str, server.SessionData] = {}
         client_writers: list[asyncio.StreamWriter] = []
         proxy: RecordingTCPProxy | None = None
@@ -307,6 +312,7 @@ async def run_demo() -> None:
                         writer,
                         runtime_cfg=runtime_config,
                         jwks=jwks,
+                        userinfo_fn=lambda tok: demo_access_profiles[tok],
                     ),
                     "127.0.0.1",
                     0,
@@ -345,6 +351,7 @@ async def run_demo() -> None:
                     writer_a,
                     token_a,
                     nonce_a,
+                    access_token="ya29.demo-alice",
                 )
                 tls_a = writer_a.get_extra_info("ssl_object")
                 print(
@@ -379,6 +386,7 @@ async def run_demo() -> None:
                     writer_b,
                     token_b,
                     nonce_b,
+                    access_token="ya29.demo-bob",
                 )
                 tls_b = writer_b.get_extra_info("ssl_object")
                 print(
